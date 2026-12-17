@@ -371,4 +371,5 @@ EXPORT_SYMBOL(qcom_destroy_ramdump_device);
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Ramdump driver");
 MODULE_LICENSE("GPL v2");
 
+
 MODULE_IMPORT_NS("DMA_BUF");
