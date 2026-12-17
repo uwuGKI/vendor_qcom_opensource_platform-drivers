@@ -46,7 +46,7 @@ const struct attribute_group *esoc_clink_attr_groups[] = {
 	NULL,
 };
 
-static int esoc_bus_match(struct device *dev, struct device_driver *drv)
+static int esoc_bus_match(struct device *dev, const struct device_driver *drv)
 {
 	int i = 0, match = 1;
 	struct esoc_clink *esoc_clink = to_esoc_clink(dev);
