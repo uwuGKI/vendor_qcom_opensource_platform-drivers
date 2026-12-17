@@ -160,7 +160,7 @@ static int _qcom_cc_register_board_clk(struct device *dev, const char *path,
 	if (!node) {
 		fixed = devm_kzalloc(dev, sizeof(*fixed), GFP_KERNEL);
 		if (!fixed)
-			return -EINVAL;
+			return -ENOMEM;
 
 		fixed->fixed_rate = rate;
 		fixed->hw.init = &init_data;
@@ -177,7 +177,7 @@ static int _qcom_cc_register_board_clk(struct device *dev, const char *path,
 	if (add_factor) {
 		factor = devm_kzalloc(dev, sizeof(*factor), GFP_KERNEL);
 		if (!factor)
-			return -EINVAL;
+			return -ENOMEM;
 
 		factor->mult = factor->div = 1;
 		factor->hw.init = &init_data;
@@ -438,10 +438,8 @@ EXPORT_SYMBOL_GPL(qcom_cc_probe_by_index);
 
 void qcom_cc_sync_state(struct device *dev, const struct qcom_cc_desc *desc)
 {
-	dev_info(dev, "sync-state\n");
-	clk_sync_state(dev);
-
-	clk_vdd_proxy_unvote(dev, desc);
+	(void)desc;
+	dev_info(dev, "sync-state (keeping continuous-splash clk/vdd votes active)\n");
 }
 EXPORT_SYMBOL(qcom_cc_sync_state);
 
