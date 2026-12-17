@@ -36,6 +36,7 @@ static struct clk_branch tcsr_pcie_0_clkref_en = {
 		.hw.init = &(struct clk_init_data){
 			.name = "tcsr_pcie_0_clkref_en",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -49,6 +50,7 @@ static struct clk_branch tcsr_pcie_1_clkref_en = {
 		.hw.init = &(struct clk_init_data){
 			.name = "tcsr_pcie_1_clkref_en",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -62,6 +64,7 @@ static struct clk_branch tcsr_ufs_clkref_en = {
 		.hw.init = &(struct clk_init_data){
 			.name = "tcsr_ufs_clkref_en",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -75,6 +78,7 @@ static struct clk_branch tcsr_ufs_pad_clkref_en = {
 		.hw.init = &(struct clk_init_data){
 			.name = "tcsr_ufs_pad_clkref_en",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -88,6 +92,7 @@ static struct clk_branch tcsr_usb2_clkref_en = {
 		.hw.init = &(struct clk_init_data){
 			.name = "tcsr_usb2_clkref_en",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -101,6 +106,7 @@ static struct clk_branch tcsr_usb3_clkref_en = {
 		.hw.init = &(struct clk_init_data){
 			.name = "tcsr_usb3_clkref_en",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
