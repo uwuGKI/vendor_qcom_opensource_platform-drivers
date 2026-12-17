@@ -9191,9 +9191,9 @@ static const struct of_device_id of_i2c_id_table[] = {
 };
 MODULE_DEVICE_TABLE(of, of_i2c_id_table);
 
-static int pcie_i2c_ctrl_probe(struct i2c_client *client,
-				    const struct i2c_device_id *id)
+static int pcie_i2c_ctrl_probe(struct i2c_client *client)
 {
+	const struct i2c_device_id *id = i2c_client_get_device_id(client);
 	int rc_index = -EINVAL;
 	enum i2c_client_id client_id = I2C_CLIENT_ID_INVALID;
 	struct pcie_i2c_ctrl *i2c_ctrl;
