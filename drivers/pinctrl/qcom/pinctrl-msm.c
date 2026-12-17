@@ -257,7 +257,7 @@ static int msm_pinmux_set_mux(struct pinctrl_dev *pctldev,
 	 */
 	if (d && i != gpio_func &&
 	    !test_and_set_bit(d->hwirq, pctrl->disabled_for_mux))
-		disable_irq(irq);
+		disable_irq_nosync(irq);
 
 	raw_spin_lock_irqsave(&pctrl->lock, flags);
 
@@ -683,6 +683,12 @@ static void msm_gpio_set(struct gpio_chip *chip, unsigned offset, int value)
 	u32 val;
 
 	g = &pctrl->soc->groups[offset];
+
+//#ifdef OPLUS_ARCH_EXTENDS
+	val = msm_readl_ctl(pctrl, g);
+	val |= BIT(EGPIO_ENABLE);
+	msm_writel_ctl(val, pctrl, g);
+//#endif /* OPLUS_ARCH_EXTENDS */
 
 	raw_spin_lock_irqsave(&pctrl->lock, flags);
 
