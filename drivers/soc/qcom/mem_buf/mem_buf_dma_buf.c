@@ -6,6 +6,8 @@
 
 #define pr_fmt(fmt) "mem_buf_vmperm: " fmt
 
+#include <linux/dma-heap.h>
+#include <linux/fcntl.h>
 #include <linux/highmem.h>
 #include <linux/mem-buf-exporter.h>
 #include "mem-buf-dev.h"
@@ -173,7 +175,7 @@ struct mem_buf_vmperm *mem_buf_vmperm_alloc(struct sg_table *sgt)
 	int vmids[1];
 	int perms[1];
 
-	vmids[0] = current_vmid;
+	vmids[0] = (current_vmid > 0) ? current_vmid : VMID_HLOS;
 	perms[0] = PERM_READ | PERM_WRITE | PERM_EXEC;
 	return mem_buf_vmperm_alloc_flags(sgt, 0,
 		vmids, perms, 1);
@@ -254,15 +256,129 @@ int mem_buf_dma_buf_attach(struct dma_buf *dmabuf, struct dma_buf_attachment *at
 }
 EXPORT_SYMBOL(mem_buf_dma_buf_attach);
 
+static DEFINE_MUTEX(mem_buf_hlos_ops_lock);
+static const struct dma_buf_ops *mem_buf_aston_heap_ops;
+static const struct dma_buf_ops *mem_buf_native_sys_ops;
+static const struct dma_buf_ops *mem_buf_native_cma_ops;
+
+static const struct dma_buf_ops *mem_buf_probe_heap_ops(const char *name)
+{
+	const struct dma_buf_ops *ops = NULL;
+	struct dma_heap *heap = dma_heap_find(name);
+
+	if (heap) {
+		struct dma_buf *dbuf = dma_heap_buffer_alloc(heap, PAGE_SIZE,
+							     O_RDWR, 0);
+		if (!IS_ERR_OR_NULL(dbuf)) {
+			ops = dbuf->ops;
+			dma_buf_put(dbuf);
+		}
+		dma_heap_put(heap);
+	}
+	return ops;
+}
+
+static bool mem_buf_is_aston_hlos_dmabuf(struct dma_buf *dmabuf)
+{
+	struct aston_hlos_dmabuf_meta *meta;
+	const struct dma_buf_ops *ops;
+
+	if (!dmabuf || !dmabuf->ops || !dmabuf->priv)
+		return false;
+
+	ops = READ_ONCE(mem_buf_aston_heap_ops);
+	if (!ops) {
+		mutex_lock(&mem_buf_hlos_ops_lock);
+		ops = mem_buf_aston_heap_ops;
+		if (!ops) {
+			ops = mem_buf_probe_heap_ops("qcom,system");
+			if (!ops)
+				ops = mem_buf_probe_heap_ops("qcom,display");
+			if (ops)
+				WRITE_ONCE(mem_buf_aston_heap_ops, ops);
+		}
+		mutex_unlock(&mem_buf_hlos_ops_lock);
+	}
+	if (!ops || dmabuf->ops != ops)
+		return false;
+
+	meta = dmabuf->priv;
+	return meta->magic == ASTON_HLOS_DMABUF_MAGIC;
+}
+
+static bool mem_buf_is_native_system_dmabuf(struct dma_buf *dmabuf)
+{
+	const struct dma_buf_ops *sys_ops;
+	const struct dma_buf_ops *cma_ops;
+
+	if (!dmabuf || !dmabuf->ops)
+		return false;
+
+	sys_ops = READ_ONCE(mem_buf_native_sys_ops);
+	cma_ops = READ_ONCE(mem_buf_native_cma_ops);
+	if (!sys_ops || !cma_ops) {
+		mutex_lock(&mem_buf_hlos_ops_lock);
+		sys_ops = mem_buf_native_sys_ops;
+		if (!sys_ops) {
+			sys_ops = mem_buf_probe_heap_ops("system");
+			if (!sys_ops)
+				sys_ops = mem_buf_probe_heap_ops("system-uncached");
+			if (sys_ops)
+				WRITE_ONCE(mem_buf_native_sys_ops, sys_ops);
+		}
+		cma_ops = mem_buf_native_cma_ops;
+		if (!cma_ops) {
+			cma_ops = mem_buf_probe_heap_ops("reserved");
+			if (!cma_ops)
+				cma_ops = mem_buf_probe_heap_ops("default_cma_region");
+			if (cma_ops)
+				WRITE_ONCE(mem_buf_native_cma_ops, cma_ops);
+		}
+		mutex_unlock(&mem_buf_hlos_ops_lock);
+	}
+	if ((sys_ops && dmabuf->ops == sys_ops) ||
+	    (cma_ops && dmabuf->ops == cma_ops))
+		return true;
+
+	pr_warn_ratelimited("rejected unknown dmabuf exporter=%s ops=%ps\n",
+			    dmabuf->exp_name ?: "?", dmabuf->ops);
+	return false;
+}
+
 struct mem_buf_vmperm *to_mem_buf_vmperm(struct dma_buf *dmabuf)
 {
 	struct mem_buf_dma_buf_ops *ops;
 
-	if (dmabuf->ops->attach != mem_buf_dma_buf_attach)
+	if (!dmabuf || !dmabuf->ops)
 		return ERR_PTR(-EINVAL);
 
-	ops = container_of(dmabuf->ops, struct mem_buf_dma_buf_ops, dma_ops);
-	return ops->lookup(dmabuf);
+	if (dmabuf->ops->attach == mem_buf_dma_buf_attach) {
+		ops = container_of(dmabuf->ops, struct mem_buf_dma_buf_ops, dma_ops);
+		return ops->lookup(dmabuf);
+	}
+
+	if (mem_buf_is_aston_hlos_dmabuf(dmabuf)) {
+		struct aston_hlos_dmabuf_meta *meta = dmabuf->priv;
+		struct mem_buf_vmperm *vmperm = READ_ONCE(meta->vmperm);
+
+		if (!vmperm) {
+			mutex_lock(&mem_buf_hlos_ops_lock);
+			vmperm = meta->vmperm;
+			if (!vmperm) {
+				vmperm = mem_buf_vmperm_alloc(&meta->sgt);
+				if (!IS_ERR(vmperm)) {
+					vmperm->dmabuf = dmabuf;
+					meta->vmperm_release_fn =
+						mem_buf_vmperm_release;
+					WRITE_ONCE(meta->vmperm, vmperm);
+				}
+			}
+			mutex_unlock(&mem_buf_hlos_ops_lock);
+		}
+		return vmperm;
+	}
+
+	return ERR_PTR(-EINVAL);
 }
 EXPORT_SYMBOL(to_mem_buf_vmperm);
 
@@ -627,9 +743,17 @@ bool mem_buf_dma_buf_exclusive_owner(struct dma_buf *dmabuf)
 	struct mem_buf_vmperm *vmperm;
 	bool ret = false;
 
-	vmperm = to_mem_buf_vmperm(dmabuf);
-	if (WARN_ON(IS_ERR(vmperm)))
+	if (!dmabuf)
 		return false;
+
+	vmperm = to_mem_buf_vmperm(dmabuf);
+	if (IS_ERR(vmperm)) {
+		/*
+		 * Allow verified mainline GKI system heap buffers owned by HLOS,
+		 * while rejecting unknown external DMA-BUF exporters.
+		 */
+		return mem_buf_is_native_system_dmabuf(dmabuf);
+	}
 
 	mutex_lock(&vmperm->lock);
 	ret = !vmperm->flags;
@@ -646,9 +770,28 @@ int mem_buf_dma_buf_copy_vmperm(struct dma_buf *dmabuf, int **vmids,
 	int *vmids_copy, *perms_copy;
 	int ret;
 
+	if (!dmabuf || !vmids || !perms || !nr_acl_entries)
+		return -EINVAL;
+
 	vmperm = to_mem_buf_vmperm(dmabuf);
-	if (IS_ERR(vmperm))
-		return PTR_ERR(vmperm);
+	if (IS_ERR(vmperm)) {
+		if (!mem_buf_is_native_system_dmabuf(dmabuf))
+			return PTR_ERR(vmperm);
+		vmids_copy = kmalloc(sizeof(*vmids_copy), GFP_KERNEL);
+		if (!vmids_copy)
+			return -ENOMEM;
+		perms_copy = kmalloc(sizeof(*perms_copy), GFP_KERNEL);
+		if (!perms_copy) {
+			kfree(vmids_copy);
+			return -ENOMEM;
+		}
+		*vmids_copy = (current_vmid > 0) ? current_vmid : VMID_HLOS;
+		*perms_copy = PERM_READ | PERM_WRITE | PERM_EXEC;
+		*vmids = vmids_copy;
+		*perms = perms_copy;
+		*nr_acl_entries = 1;
+		return 0;
+	}
 
 	mutex_lock(&vmperm->lock);
 	size = sizeof(*vmids_copy) * vmperm->nr_acl_entries;
