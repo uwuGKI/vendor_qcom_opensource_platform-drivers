@@ -11,6 +11,8 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
+#include <linux/crc32.h>
+#include <linux/sysfs.h>
 
 /* SDAM NVMEM register offsets: */
 #define REG_SDAM_COUNT		0x45
@@ -41,6 +43,8 @@ struct pmic_pon_log_dev {
 	struct nvmem_device		**nvmem;
 	int				nvmem_count;
 	int				sdam_fifo_count;
+	int				last_sdam_end;
+	int				last_addr_end;
 };
 
 enum pmic_pon_state {
@@ -300,7 +304,7 @@ static int pmic_pon_log_print_reason(char *buf, int buf_size, u8 data,
 #define BUF_SIZE 128
 
 static int pmic_pon_log_parse_entry(const struct pmic_pon_log_entry *entry,
-		void *ipc_log)
+		void *ipc_log, u32 fifo_index)
 {
 	char buf[BUF_SIZE];
 	const char *label = NULL;
@@ -477,7 +481,10 @@ static int pmic_pon_log_parse_entry(const struct pmic_pon_log_entry *entry,
 	}
 
 	if (is_important)
-		pr_info("PMIC PON log: %s\n", buf);
+		pr_info("PMIC PON log: %s [sdam=%u addr=0x%02x state=0x%02x event=0x%02x data=0x%04x]\n",
+			buf, fifo_index / FIFO_SIZE,
+			REG_FIFO_DATA_START + fifo_index % FIFO_SIZE,
+			entry->state, entry->event, data);
 	else
 		pr_debug("PMIC PON log: %s\n", buf);
 
@@ -490,6 +497,190 @@ static int pmic_pon_log_parse_entry(const struct pmic_pon_log_entry *entry,
 
 	return 0;
 }
+
+
+/*
+ * Aston diagnostics: decode the previous AP reset from the PMIC FIFO.
+ *
+ * The FIFO only stores raw events. Print the newest complete reset record
+ * (reset trigger + reset type + the PON trigger reason that followed it), a
+ * newest-first list of the recent reset records and a CRC32 fingerprint of the
+ * recorded entries. The fingerprint makes boot-to-boot diffs unambiguous even
+ * when the FIFO wraps. The same text is kept in memory and exported through
+ * the pmic_pon_summary sysfs attribute for the early diagnostic loader.
+ *
+ * Note: on this board the AP reset itself deasserts PS_HOLD, so a planned
+ * reboot, a panic reboot and a watchdog reset can all leave
+ * "PS_HOLD + HARD_RESET" behind. This summary must not be read as a crash
+ * signature on its own.
+ */
+#define PON_SUMMARY_LEN		1024
+#define PON_SUMMARY_RECORDS	3
+
+static char pmic_pon_last_summary[PON_SUMMARY_LEN];
+
+static const char *pmic_pon_map_label(const struct pmic_pon_trigger_mapping *map,
+				      size_t count, u16 code)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (map[i].code == code)
+			return map[i].label;
+	}
+
+	return NULL;
+}
+
+static void pmic_pon_format_trigger(char *buf, size_t size, u16 code,
+				    const struct pmic_pon_trigger_mapping *map,
+				    size_t count)
+{
+	const char *label = pmic_pon_map_label(map, count, code);
+
+	if (label)
+		scnprintf(buf, size, "%s", label);
+	else
+		scnprintf(buf, size, "0x%04x", code);
+}
+
+static void pmic_pon_format_reset_type(char *buf, size_t size, u8 value)
+{
+	if (value < ARRAY_SIZE(pmic_pon_reset_type_label) &&
+	    pmic_pon_reset_type_label[value])
+		scnprintf(buf, size, "%s", pmic_pon_reset_type_label[value]);
+	else
+		scnprintf(buf, size, "0x%02x", value);
+}
+
+static void pmic_pon_log_summary(struct pmic_pon_log_dev *pon_dev)
+{
+	char records[320] = "none";
+	char pon[96] = "";
+	char type[24] = "";
+	char last_trigger[48] = "none";
+	char last_type[24] = "none";
+	char last_pon[96] = "none";
+	u16 fault12 = 0, fundamental = 0;
+	u8 fault3 = 0, warm_reset = 0;
+	size_t rec_used = 0;
+	int i, record_count = 0;
+	u32 crc;
+
+	if (!pon_dev->log_len) {
+		scnprintf(pmic_pon_last_summary, PON_SUMMARY_LEN,
+			  "fifo=empty\n");
+		pr_info("PMIC PON SUMMARY: fifo=empty\n");
+		return;
+	}
+
+	crc = crc32_le(~0, (const u8 *)pon_dev->log,
+		       pon_dev->log_len * sizeof(*pon_dev->log));
+	crc = ~crc;
+
+	/* Newest first: the PON triggers of the current boot, then the reset
+	 * that ended the previous boot, then the older history. */
+	for (i = pon_dev->log_len - 1; i >= 0; i--) {
+		const struct pmic_pon_log_entry *e = &pon_dev->log[i];
+		u16 data = (e->data1 << 8) | e->data0;
+
+		switch (e->event) {
+		case PMIC_PON_EVENT_PON_TRIGGER_RECEIVED: {
+			char one[32];
+
+			pmic_pon_format_trigger(one, sizeof(one), data,
+						pmic_pon_pon_trigger_map,
+						ARRAY_SIZE(pmic_pon_pon_trigger_map));
+			if (pon[0])
+				scnprintf(pon + strlen(pon),
+					  sizeof(pon) - strlen(pon), ",%s", one);
+			else
+				scnprintf(pon, sizeof(pon), "%s", one);
+			break;
+		}
+		case PMIC_PON_EVENT_RESET_TYPE:
+			pmic_pon_format_reset_type(type, sizeof(type), e->data0);
+			break;
+		case PMIC_PON_EVENT_RESET_TRIGGER_RECEIVED:
+			if (record_count < PON_SUMMARY_RECORDS) {
+				char trigger[48];
+				char rec[160];
+
+				pmic_pon_format_trigger(trigger, sizeof(trigger), data,
+							pmic_pon_reset_trigger_map,
+							ARRAY_SIZE(pmic_pon_reset_trigger_map));
+				if (!type[0])
+					scnprintf(type, sizeof(type), "unknown");
+				scnprintf(rec, sizeof(rec), "%s/%s(pon=%s)",
+					  trigger, type, pon[0] ? pon : "none");
+				if (!record_count) {
+					scnprintf(records, sizeof(records), "%s", rec);
+					scnprintf(last_trigger, sizeof(last_trigger),
+						  "%s", trigger);
+					scnprintf(last_type, sizeof(last_type),
+						  "%s", type);
+					scnprintf(last_pon, sizeof(last_pon), "%s",
+						  pon[0] ? pon : "none");
+					rec_used = strlen(records);
+				} else if (rec_used < sizeof(records)) {
+					rec_used += scnprintf(records + rec_used,
+							      sizeof(records) - rec_used,
+							      "; %s", rec);
+				}
+				record_count++;
+			}
+			pon[0] = '\0';
+			type[0] = '\0';
+			break;
+		case PMIC_PON_EVENT_FAULT_REASON_1_2:
+			if (!fault12)
+				fault12 = data;
+			break;
+		case PMIC_PON_EVENT_FAULT_REASON_3:
+			if (!fault3)
+				fault3 = e->data0;
+			break;
+		case PMIC_PON_EVENT_FUNDAMENTAL_RESET:
+			if (!fundamental)
+				fundamental = data;
+			break;
+		case PMIC_PON_EVENT_WARM_RESET_COUNT:
+			if (!warm_reset)
+				warm_reset = e->data0;
+			break;
+		default:
+			break;
+		}
+	}
+
+	scnprintf(pmic_pon_last_summary, PON_SUMMARY_LEN,
+		  "fifo_next_sdam=%u fifo_next_addr=0x%02x fifo_entries=%d fifo_used=%d fifo_crc32=0x%08x\n"
+		  "last_reset_trigger=%s last_reset_type=%s last_pon_trigger=%s\n"
+		  "reset_records=%s\n"
+		  "warm_reset_count=%u fault_reason12=0x%04x fault_reason3=0x%02x fundamental=0x%04x\n"
+		  "note=PS_HOLD+HARD_RESET is also produced by a planned reboot on this board\n",
+		  pon_dev->last_sdam_end, pon_dev->last_addr_end,
+		  pon_dev->log_max_entries, pon_dev->log_len, crc,
+		  last_trigger, last_type, last_pon, records,
+		  warm_reset, fault12, fault3, fundamental);
+	pr_info("PMIC PON SUMMARY:\n%s", pmic_pon_last_summary);
+}
+
+static ssize_t pmic_pon_summary_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s",
+			  pmic_pon_last_summary[0] ? pmic_pon_last_summary
+						   : "unavailable\n");
+}
+
+static DEVICE_ATTR_RO(pmic_pon_summary);
+
+static struct attribute *pmic_pon_attrs[] = {
+	&dev_attr_pmic_pon_summary.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(pmic_pon);
 
 static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 {
@@ -520,6 +711,8 @@ static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 	}
 
 	fifo_index_end = sdam_end * FIFO_SIZE + addr_end - REG_FIFO_DATA_START;
+	dev_info(pon_dev->dev, "PON FIFO next sdam=%d addr=0x%02x capacity=%d entries\n",
+		 sdam_end, addr_end, pon_dev->log_max_entries);
 
 	/*
 	 * Calculate the FIFO start index from the end index assuming that the
@@ -531,7 +724,9 @@ static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 		fifo_index_start += FIFO_SIZE * pon_dev->sdam_fifo_count;
 
 	for (i = 0; i < pon_dev->log_max_entries; i++) {
-		index = fifo_index_start + i * FIFO_ENTRY_SIZE;
+		/* Report the same physical position used for the read across wraps. */
+		index = (fifo_index_start + i * FIFO_ENTRY_SIZE) %
+			(FIFO_SIZE * pon_dev->sdam_fifo_count);
 
 		ret = pmic_pon_log_read_entry(pon_dev, index, &entry);
 		if (ret < 0)
@@ -547,12 +742,15 @@ static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 			continue;
 		}
 
-		ret = pmic_pon_log_parse_entry(&entry, pon_dev->ipc_log);
+		ret = pmic_pon_log_parse_entry(&entry, pon_dev->ipc_log, index);
 		if (ret < 0)
 			return ret;
 
 		pon_dev->log[pon_dev->log_len++] = entry;
 	}
+
+	pon_dev->last_sdam_end = sdam_end;
+	pon_dev->last_addr_end = addr_end;
 
 	return 0;
 }
@@ -718,6 +916,8 @@ static int pmic_pon_log_probe(struct platform_device *pdev)
 	if (ret < 0)
 		dev_err(&pdev->dev, "PMIC PON log parsing failed, ret=%d\n",
 			ret);
+	else
+		pmic_pon_log_summary(pon_dev);
 
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,pmic-fault-panic"))
 		pmic_pon_log_fault_panic(pon_dev);
@@ -744,6 +944,7 @@ static struct platform_driver pmic_pon_log_driver = {
 	.driver = {
 		.name = "qti-pmic-pon-log",
 		.of_match_table	= of_match_ptr(pmic_pon_log_of_match),
+		.dev_groups	= pmic_pon_groups,
 	},
 	.probe = pmic_pon_log_probe,
 	.remove = pmic_pon_log_remove,
