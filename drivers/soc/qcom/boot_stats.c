@@ -2,615 +2,402 @@
 /*
  * Copyright (c) 2013-2019, 2021 The Linux Foundation. All rights reserved.
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2026 Aston kernel contributors.
  */
 
-#include <linux/kernel.h>
-#include <linux/err.h>
-#include <linux/io.h>
-#include <linux/init.h>
 #include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/kobject.h>
+#include <linux/math64.h>
 #include <linux/module.h>
-#include <linux/platform_device.h>
-#include <linux/clk.h>
-#include <linux/cpu.h>
-#include <linux/sched.h>
-#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
-#include <linux/uaccess.h>
+#include <linux/sysfs.h>
 #include <soc/qcom/boot_stats.h>
 #include <soc/qcom/soc_sleep_stats.h>
-#include <linux/hashtable.h>
+#include <asm/arch_timer.h>
 
 #define MARKER_STRING_WIDTH 40
-#define TS_WHOLE_NUM_WIDTH 8
-#define TS_PRECISION_WIDTH 3
-/* Field width to consider the spaces, 's' character and \n */
-#define TIME_FIELD_MISC 4
-#define TIME_FIELD_WIDTH \
-	(TS_WHOLE_NUM_WIDTH + TS_PRECISION_WIDTH + TIME_FIELD_MISC)
-
-#define MARKER_TOTAL_LEN (MARKER_STRING_WIDTH + TIME_FIELD_WIDTH)
-#define MAX_NUM_MARKERS (PAGE_SIZE * 4 / MARKER_TOTAL_LEN)
 #define BOOTKPI_BUF_SIZE (PAGE_SIZE * 4)
-#define TIMER_KHZ 32768
-#define MSM_ARCH_TIMER_FREQ     19200000
+#define MAX_NUM_MARKERS (BOOTKPI_BUF_SIZE / 55)
+#define COUNTER_RETRIES 10
 
+/* Bootloader-owned IMEM ABI, eight consecutive little-endian 32-bit ticks. */
 struct boot_stats {
-	uint32_t bootloader_start;
-	uint32_t bootloader_end;
-	uint32_t bootloader_load_boot_start;
-	uint32_t bootloader_load_boot_end;
-	uint32_t bootloader_load_vendor_boot_start;
-	uint32_t bootloader_load_vendor_boot_end;
-	uint32_t bootloader_load_init_boot_start;
-	uint32_t bootloader_load_init_boot_end;
+	u32 bootloader_start;
+	u32 bootloader_end;
+	u32 bootloader_load_boot_start;
+	u32 bootloader_load_boot_end;
+	u32 bootloader_load_vendor_boot_start;
+	u32 bootloader_load_vendor_boot_end;
+	u32 bootloader_load_init_boot_start;
+	u32 bootloader_load_init_boot_end;
 } __packed;
 
-static void __iomem *mpm_counter_base;
-static uint32_t mpm_counter_freq;
-static struct boot_stats __iomem *boot_stats;
-static void __iomem *mpm_hr_counter_base;
-
-#ifdef CONFIG_MSM_BOOT_TIME_MARKER
-
 struct boot_marker {
-	char marker_name[MARKER_STRING_WIDTH];
-	unsigned long long timer_value;
-	struct list_head list;
-	struct hlist_node hash;
-	spinlock_t slock;
+	char name[MARKER_STRING_WIDTH];
+	u64 ticks;
 };
 
-static struct boot_marker boot_marker_list;
+static DEFINE_RAW_SPINLOCK(boot_stats_lock);
+static struct boot_marker markers[MAX_NUM_MARKERS];
+static unsigned int marker_count;
+static void __iomem *boot_imem, *mpm_counter, *mpm_hr_counter;
+static u32 mpm_frequency;
+static bool boot_stats_online;
 static struct kobject *bootkpi_obj;
-static int num_markers;
-static DECLARE_HASHTABLE(marker_htable, 5);
 
-
-#if IS_ENABLED(CONFIG_QCOM_SOC_SLEEP_STATS)
-static u64 get_time_in_msec(u64 counter)
+static u64 boot_stats_sclk_locked(void)
 {
-	counter *= MSEC_PER_SEC;
-	do_div(counter, MSM_ARCH_TIMER_FREQ);
-	return counter;
+	u32 previous, sample;
+	int attempt, retry;
+
+	if (!boot_stats_online || !mpm_counter)
+		return (u64)-EINVAL;
+	for (attempt = 0; attempt < 3; attempt++) {
+		previous = readl_relaxed(mpm_counter);
+		for (retry = 0; retry < COUNTER_RETRIES; retry++) {
+			udelay(1);
+			sample = readl_relaxed(mpm_counter);
+			if (previous == sample && sample)
+				return sample;
+			previous = sample;
+		}
+	}
+	return 0;
 }
-
-static void measure_wake_up_time(void)
-{
-	u64 wake_up_time, deep_sleep_exit_time, current_time;
-	char wakeup_marker[50] = {0,};
-
-	current_time = arch_timer_read_counter();
-	deep_sleep_exit_time = get_aosd_sleep_exit_time();
-
-	if (deep_sleep_exit_time) {
-		wake_up_time = get_time_in_msec(current_time - deep_sleep_exit_time);
-		pr_debug("Current= %llu, wakeup=%llu, kpi=%llu msec\n",
-				current_time, deep_sleep_exit_time,
-				wake_up_time);
-		snprintf(wakeup_marker, sizeof(wakeup_marker),
-				"M - STR Wakeup : %llu ms", wake_up_time);
-		destroy_marker("M - STR Wakeup");
-		place_marker(wakeup_marker);
-	} else
-		destroy_marker("M - STR Wakeup");
-}
-
-/**
- * boot_kpi_pm_notifier() - PM notifier callback function.
- * @nb:		Pointer to the notifier block.
- * @event:	Suspend state event from PM module.
- * @unused:	Null pointer from PM module.
- *
- * This function is register as callback function to get notifications
- * from the PM module on the system suspend state.
- */
-static int boot_kpi_pm_notifier(struct notifier_block *nb,
-				  unsigned long event, void *unused)
-{
-	if (event == PM_POST_SUSPEND)
-		measure_wake_up_time();
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block boot_kpi_pm_nb = {
-	.notifier_call = boot_kpi_pm_notifier,
-};
-#endif
 
 unsigned long long msm_timer_get_sclk_ticks(void)
 {
-	unsigned long long t1, t2;
-	int loop_count = 10;
-	int loop_zero_count = 3;
-	u64 tmp = USEC_PER_SEC;
-	void __iomem *sclk_tick;
+	unsigned long flags;
+	u64 ticks;
 
-	do_div(tmp, TIMER_KHZ);
-	tmp /= (loop_zero_count-1);
-	sclk_tick = mpm_counter_base;
-	if (!sclk_tick)
-		return -EINVAL;
-
-	while (loop_zero_count--) {
-		t1 = readl_relaxed(sclk_tick);
-		do {
-			udelay(1);
-			t2 = t1;
-			t1 = readl_relaxed(sclk_tick);
-		} while ((t2 != t1) && --loop_count);
-		if (!loop_count) {
-			pr_err("boot_stats: SCLK  did not stabilize\n");
-			return 0;
-		}
-		if (t1)
-			break;
-
-		udelay(tmp);
-	}
-	if (!loop_zero_count) {
-		pr_err("boot_stats: SCLK reads zero\n");
-		return 0;
-	}
-	return t1;
+	raw_spin_lock_irqsave(&boot_stats_lock, flags);
+	ticks = boot_stats_sclk_locked();
+	raw_spin_unlock_irqrestore(&boot_stats_lock, flags);
+	return ticks;
 }
 EXPORT_SYMBOL(msm_timer_get_sclk_ticks);
 
 unsigned long long msm_hr_timer_get_sclk_ticks(void)
 {
-	unsigned long long tl, th;
-	void __iomem *sclk_tick_high;
-	void __iomem *sclk_tick_low;
+	unsigned long flags;
+	u32 high, low;
+	u64 ticks = (u64)-EINVAL;
+	int retry;
 
-	if (!mpm_hr_counter_base)
-		return -EINVAL;
-
-	sclk_tick_high = mpm_hr_counter_base + 0xc;
-	sclk_tick_low = mpm_hr_counter_base + 0x8;
-
-	tl = readl_relaxed(sclk_tick_low);
-	th = readl_relaxed(sclk_tick_high);
-
-	return (th << 32) | tl;
+	raw_spin_lock_irqsave(&boot_stats_lock, flags);
+	if (!boot_stats_online || !mpm_hr_counter)
+		goto out;
+	ticks = 0;
+	for (retry = 0; retry < COUNTER_RETRIES; retry++) {
+		high = readl_relaxed(mpm_hr_counter + 0xc);
+		low = readl_relaxed(mpm_hr_counter + 0x8);
+		if (high == readl_relaxed(mpm_hr_counter + 0xc)) {
+			ticks = (u64)high << 32 | low;
+			break;
+		}
+	}
+out:
+	raw_spin_unlock_irqrestore(&boot_stats_lock, flags);
+	return ticks;
 }
 EXPORT_SYMBOL(msm_hr_timer_get_sclk_ticks);
 
-static void _destroy_boot_marker(const char *name)
+static void boot_marker_record_locked(const char *name, u64 ticks)
 {
-	struct boot_marker *marker;
-	struct boot_marker *temp_addr;
-	unsigned long flags;
+	char truncated[MARKER_STRING_WIDTH];
+	unsigned int i;
 
-	spin_lock_irqsave(&boot_marker_list.slock, flags);
-	list_for_each_entry_safe(marker, temp_addr, &boot_marker_list.list,
-			list) {
-		if (strnstr(marker->marker_name, name,
-			 strlen(marker->marker_name))) {
-			num_markers--;
-			hash_del(&marker->hash);
-			list_del(&marker->list);
-			kfree(marker);
-		}
-	}
-	spin_unlock_irqrestore(&boot_marker_list.slock, flags);
-}
-
-/*
- * Function to calculate the cumulative sum of all
- * the characters in the string
- */
-static unsigned int calculate_marker_charsum(const char *name)
-{
-	unsigned int sum = 0;
-	int len = strlen(name);
-
-	do {
-		sum += (unsigned int)name[--len];
-	} while (len);
-
-	return sum;
-}
-
-static struct boot_marker *find_entry(const char *name)
-{
-	struct boot_marker *marker;
-	unsigned int sum = calculate_marker_charsum(name);
-
-	hash_for_each_possible(marker_htable, marker, hash, sum) {
-		if (!strcmp(marker->marker_name, name))
-			return marker;
-	}
-
-	return NULL;
-}
-
-static void _create_boot_marker(const char *name,
-		unsigned long long timer_value)
-{
-	struct boot_marker *new_boot_marker;
-	struct boot_marker *marker;
-	unsigned long flags;
-	unsigned int sum;
-
-	if (num_markers >= MAX_NUM_MARKERS) {
-		pr_err("boot_stats: Cannot create marker %s. Limit exceeded!\n",
-			name);
+	if (!name || !*name || !boot_stats_online)
 		return;
+	strscpy(truncated, name, sizeof(truncated));
+	for (i = 0; i < marker_count; i++)
+		if (!strcmp(markers[i].name, truncated))
+			break;
+	if (i == marker_count) {
+		if (marker_count == MAX_NUM_MARKERS)
+			return;
+		marker_count++;
+		strscpy(markers[i].name, truncated, sizeof(markers[i].name));
 	}
-
-	marker = find_entry(name);
-	if (marker) {
-		marker->timer_value = timer_value;
-		return;
-	}
-
-	pr_debug("%-*s%*llu.%0*llu seconds\n",
-			MARKER_STRING_WIDTH, name,
-			TS_WHOLE_NUM_WIDTH, timer_value/TIMER_KHZ,
-			TS_PRECISION_WIDTH, ((timer_value % TIMER_KHZ)
-			 * 1000) / TIMER_KHZ);
-
-	new_boot_marker = kmalloc(sizeof(*new_boot_marker), GFP_ATOMIC);
-	if (!new_boot_marker)
-		return;
-
-	strscpy(new_boot_marker->marker_name, name,
-			sizeof(new_boot_marker->marker_name));
-	new_boot_marker->timer_value = timer_value;
-	sum = calculate_marker_charsum(new_boot_marker->marker_name);
-
-	spin_lock_irqsave(&boot_marker_list.slock, flags);
-	list_add_tail(&(new_boot_marker->list), &(boot_marker_list.list));
-	hash_add(marker_htable, &new_boot_marker->hash, sum);
-	spin_unlock_irqrestore(&boot_marker_list.slock, flags);
-	num_markers++;
-}
-
-static void boot_marker_cleanup(void)
-{
-	struct boot_marker *marker;
-	struct boot_marker *temp_addr;
-	unsigned long flags;
-
-	spin_lock_irqsave(&boot_marker_list.slock, flags);
-	list_for_each_entry_safe(marker, temp_addr, &boot_marker_list.list,
-			list) {
-		num_markers--;
-		hash_del(&marker->hash);
-		list_del(&marker->list);
-		kfree(marker);
-	}
-	spin_unlock_irqrestore(&boot_marker_list.slock, flags);
+	markers[i].ticks = ticks;
 }
 
 void place_marker(const char *name)
 {
-	_create_boot_marker((char *)name, msm_timer_get_sclk_ticks());
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&boot_stats_lock, flags);
+	boot_marker_record_locked(name, boot_stats_sclk_locked());
+	raw_spin_unlock_irqrestore(&boot_stats_lock, flags);
 }
 EXPORT_SYMBOL(place_marker);
 
 void destroy_marker(const char *name)
 {
-	_destroy_boot_marker((char *) name);
+	unsigned long flags;
+	unsigned int i = 0;
+
+	if (!name)
+		return;
+	raw_spin_lock_irqsave(&boot_stats_lock, flags);
+	while (i < marker_count) {
+		if (!strstr(markers[i].name, name)) {
+			i++;
+			continue;
+		}
+		marker_count--;
+		memmove(&markers[i], &markers[i + 1], (marker_count - i) * sizeof(*markers));
+	}
+	raw_spin_unlock_irqrestore(&boot_stats_lock, flags);
 }
 EXPORT_SYMBOL(destroy_marker);
 
-static void set_bootloader_stats(void)
+static ssize_t bootkpi_reader(struct file *file, struct kobject *obj,
+			      const struct bin_attribute *attr, char *buffer, loff_t offset, size_t count)
 {
-	unsigned long long ts1, ts2;
-
-	if (IS_ERR_OR_NULL(boot_stats)) {
-		pr_err("boot_marker: imem not initialized!\n");
-		return;
-	}
-
-	_create_boot_marker("M - APPSBL Start - ",
-			readl_relaxed(&boot_stats->bootloader_start));
-
-	ts1 = readl_relaxed(&boot_stats->bootloader_load_boot_start);
-	if (ts1) {
-		_create_boot_marker("M - APPSBL Boot Load Start - ", ts1);
-		ts2 = readl_relaxed(&boot_stats->bootloader_load_boot_end);
-		_create_boot_marker("M - APPSBL Boot Load End - ", ts2);
-		_create_boot_marker("D - APPSBL Boot Load Time - ", ts2 - ts1);
-	}
-
-	ts1 = readl_relaxed(&boot_stats->bootloader_load_vendor_boot_start);
-	if (ts1) {
-		_create_boot_marker("M - APPSBL Vendor Boot Load Start - ", ts1);
-		ts2 = readl_relaxed(&boot_stats->bootloader_load_vendor_boot_end);
-		_create_boot_marker("M - APPSBL Vendor Boot Load End - ", ts2);
-		_create_boot_marker("D - APPSBL Vendor Boot Load Time - ", ts2 - ts1);
-	}
-
-	ts1 = readl_relaxed(&boot_stats->bootloader_load_init_boot_start);
-	if (ts1) {
-		_create_boot_marker("M - APPSBL Init Boot Load Start - ", ts1);
-		ts2 = readl_relaxed(&boot_stats->bootloader_load_init_boot_end);
-		_create_boot_marker("M - APPSBL Init Boot Load End - ", ts2);
-		_create_boot_marker("D - APPSBL Init Load Time - ", ts2 - ts1);
-	}
-
-	_create_boot_marker("M - APPSBL End - ",
-			readl_relaxed(&boot_stats->bootloader_end));
-}
-
-static ssize_t bootkpi_reader(struct file *fp, struct kobject *obj,
-		struct bin_attribute *bin_attr, char *user_buffer, loff_t off,
-		size_t count)
-{
-	struct boot_marker *marker;
-	unsigned long long ts_whole_num, ts_precision;
+	struct boot_marker *snapshot;
+	unsigned int i, number;
 	unsigned long flags;
-	static char *kpi_buf;
-	static int temp;
-	int ret = 0;
+	u32 frequency;
+	u64 seconds, remainder;
+	char *text;
+	size_t length = 0;
+	ssize_t ret;
 
-	if (!kpi_buf) {
-		kpi_buf = kmalloc(BOOTKPI_BUF_SIZE, GFP_KERNEL);
-		if (!kpi_buf)
-			return -ENOMEM;
+	if (offset < 0)
+		return -EINVAL;
+	if (!count)
+		return 0;
+	snapshot = kmalloc_array(MAX_NUM_MARKERS, sizeof(*snapshot), GFP_KERNEL);
+	if (!snapshot)
+		return -ENOMEM;
+	text = kmalloc(BOOTKPI_BUF_SIZE, GFP_KERNEL);
+	if (!text) {
+		kfree(snapshot);
+		return -ENOMEM;
 	}
-
-	if (!temp) {
-		spin_lock_irqsave(&boot_marker_list.slock, flags);
-		list_for_each_entry(marker, &boot_marker_list.list, list) {
-			WARN_ON((BOOTKPI_BUF_SIZE - temp) <= 0);
-
-			ts_whole_num = marker->timer_value/TIMER_KHZ;
-			ts_precision = ((marker->timer_value % TIMER_KHZ)
-					* 1000)	/ TIMER_KHZ;
-
-			/*
-			 * Field width of
-			 * Marker name		- MARKER_STRING_WIDTH
-			 * Timestamp		- TS_WHOLE_NUM_WIDTH
-			 * Timestamp precision	- TS_PRECISION_WIDTH
-			 */
-			temp += scnprintf(kpi_buf + temp,
-					BOOTKPI_BUF_SIZE - temp,
-					"%-*s%*llu.%0*llu s\n",
-					MARKER_STRING_WIDTH,
-					marker->marker_name,
-					TS_WHOLE_NUM_WIDTH, ts_whole_num,
-					TS_PRECISION_WIDTH, ts_precision);
-
-
-		}
-
-		spin_unlock_irqrestore(&boot_marker_list.slock, flags);
+	raw_spin_lock_irqsave(&boot_stats_lock, flags);
+	number = marker_count;
+	frequency = mpm_frequency;
+	memcpy(snapshot, markers, number * sizeof(*markers));
+	raw_spin_unlock_irqrestore(&boot_stats_lock, flags);
+	for (i = 0; i < number && length < BOOTKPI_BUF_SIZE - 1; i++) {
+		seconds = div64_u64_rem(snapshot[i].ticks, frequency, &remainder);
+		length += scnprintf(text + length, BOOTKPI_BUF_SIZE - length, "%-40s%8llu.%03llu s\n",
+				    snapshot[i].name, seconds, div_u64(remainder * 1000, frequency));
 	}
-
-	if (temp - off > count)
-		ret = scnprintf(user_buffer, count, "%s", kpi_buf + off);
-	else
-		ret = scnprintf(user_buffer, temp + 1 - off, "%s", kpi_buf + off);
-
-	if (ret == 0) {
-		kfree(kpi_buf);
-		kpi_buf = NULL;
-		temp = 0;
-	}
+	ret = memory_read_from_buffer(buffer, count, &offset, text, length);
+	kfree(text);
+	kfree(snapshot);
 	return ret;
 }
 
-static ssize_t bootkpi_writer(struct file *fp, struct kobject *obj,
-		struct bin_attribute *bin_attr, char *user_buffer, loff_t off,
-		size_t count)
+static ssize_t bootkpi_writer(struct file *file, struct kobject *obj,
+			      const struct bin_attribute *attr, char *buffer, loff_t offset, size_t count)
 {
-	int rc = 0;
-	char buf[MARKER_STRING_WIDTH];
+	char name[MARKER_STRING_WIDTH];
 
-	if (count >= MARKER_STRING_WIDTH)
+	if (count >= sizeof(name))
 		return -EINVAL;
-
-	rc = scnprintf(buf, sizeof(buf) - 1, "%s", user_buffer);
-	if (rc < 0)
-		return rc;
-
-	buf[rc] = '\0';
-	place_marker(buf);
-	return rc;
+	memcpy(name, buffer, count);
+	name[count] = '\0';
+	place_marker(name);
+	return count;
 }
 
-static ssize_t mpm_timer_read(struct kobject *obj, struct kobj_attribute *attr,
-		char *user_buffer)
+static ssize_t mpm_timer_show(struct kobject *obj, struct kobj_attribute *attr, char *buffer)
 {
-	unsigned long long timer_value;
-	char buf[100];
-	int temp = 0;
+	u64 ticks = msm_timer_get_sclk_ticks();
+	u64 seconds, remainder;
 
-	timer_value = msm_timer_get_sclk_ticks();
-
-	temp = scnprintf(buf, sizeof(buf), "%llu.%03llu seconds\n",
-			timer_value/TIMER_KHZ,
-			(((timer_value % TIMER_KHZ) * 1000) / TIMER_KHZ));
-
-	return scnprintf(user_buffer, temp + 1, "%s\n", buf);
+	seconds = div64_u64_rem(ticks, mpm_frequency, &remainder);
+	return sysfs_emit(buffer, "%llu.%03llu seconds\n", seconds,
+			  div_u64(remainder * 1000, mpm_frequency));
 }
 
-static struct bin_attribute kpi_values_attribute =
+static struct kobj_attribute mpm_timer_attr = __ATTR(mpm_timer, 0444, mpm_timer_show, NULL);
+static const struct bin_attribute kpi_values_attr =
 	__BIN_ATTR(kpi_values, 0664, bootkpi_reader, bootkpi_writer, 0);
+static struct attribute *bootkpi_attrs[] = { &mpm_timer_attr.attr, NULL };
+static const struct bin_attribute * const bootkpi_bin_attrs[] = { &kpi_values_attr, NULL };
+static const struct attribute_group bootkpi_group = {
+	.attrs = bootkpi_attrs,
+	.bin_attrs = bootkpi_bin_attrs,
+};
 
-static struct kobj_attribute mpm_timer_attribute =
-	__ATTR(mpm_timer, 0444, mpm_timer_read, NULL);
-
-static int bootkpi_sysfs_init(void)
+static int bootkpi_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
+	u64 now, exited, milliseconds;
+	u32 rate;
+	char name[50];
+
+	if (action != PM_POST_SUSPEND)
+		return NOTIFY_DONE;
+	now = arch_timer_read_counter();
+	exited = get_aosd_sleep_exit_time();
+	rate = arch_timer_get_cntfrq();
+	destroy_marker("M - STR Wakeup");
+	if (exited && exited <= now && rate) {
+		milliseconds = mul_u64_u32_div(now - exited, MSEC_PER_SEC, rate);
+		snprintf(name, sizeof(name), "M - STR Wakeup : %llu ms", milliseconds);
+		place_marker(name);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block bootkpi_pm_nb = { .notifier_call = bootkpi_pm_notify };
+
+static void __iomem *boot_stats_map(const char *compatible, size_t minimum, u32 *frequency)
+{
+	struct device_node *node;
+	struct resource resource;
+	void __iomem *mapping;
 	int ret;
 
-	bootkpi_obj = kobject_create_and_add("boot_kpi", kernel_kobj);
-	if (!bootkpi_obj) {
-		pr_err("boot_marker: Could not create kobject\n");
-		ret = -ENOMEM;
-		goto kobj_err;
+	node = of_find_compatible_node(NULL, NULL, compatible);
+	if (!node)
+		return ERR_PTR(-ENOENT);
+	if (!of_device_is_available(node)) {
+		ret = -ENODEV;
+		goto fail;
 	}
-
-	ret = sysfs_create_file(bootkpi_obj, &mpm_timer_attribute.attr);
-	if (ret) {
-		pr_err("boot_marker: Could not create sysfs file\n");
-		goto err;
-	}
-
-	ret = sysfs_create_bin_file(bootkpi_obj, &kpi_values_attribute);
-	if (ret) {
-		pr_err("boot_marker: Could not create sysfs bin file\n");
-		sysfs_remove_file(bootkpi_obj, &mpm_timer_attribute.attr);
-	}
-
-	return 0;
-err:
-	kobject_del(bootkpi_obj);
-kobj_err:
-	return ret;
-}
-
-static int init_bootkpi(void)
-{
-	int ret = 0;
-
-	ret = bootkpi_sysfs_init();
+	ret = of_address_to_resource(node, 0, &resource);
 	if (ret)
-		return ret;
-
-	INIT_LIST_HEAD(&boot_marker_list.list);
-	spin_lock_init(&boot_marker_list.slock);
-
-#if IS_ENABLED(CONFIG_QCOM_SOC_SLEEP_STATS)
-	ret = register_pm_notifier(&boot_kpi_pm_nb);
-	if (ret)
-		pr_err("boot_marker: power state notif error\n");
-#endif
-
-	return 0;
-}
-
-static void exit_bootkpi(void)
-{
-	boot_marker_cleanup();
-	sysfs_remove_file(bootkpi_obj, &mpm_timer_attribute.attr);
-	sysfs_remove_bin_file(bootkpi_obj, &kpi_values_attribute);
-	kobject_del(bootkpi_obj);
-}
-#endif
-
-static int mpm_parse_dt(void)
-{
-	struct device_node *np_imem, *np_mpm2, *np_mpm_hr;
-
-	np_imem = of_find_compatible_node(NULL, NULL,
-				"qcom,msm-imem-boot_stats");
-	if (!np_imem) {
-		pr_err("can't find qcom,msm-imem node\n");
-		return -ENODEV;
+		goto fail;
+	if (resource.end < resource.start || resource_size(&resource) < minimum ||
+	    !IS_ALIGNED(resource.start, sizeof(u32))) {
+		ret = -EINVAL;
+		goto fail;
 	}
-	boot_stats = of_iomap(np_imem, 0);
-	if (!boot_stats) {
-		pr_err("boot_stats: Can't map imem\n");
-		goto err1;
-	}
-
-	np_mpm2 = of_find_compatible_node(NULL, NULL,
-				"qcom,mpm2-sleep-counter");
-	if (!np_mpm2) {
-		pr_err("mpm_counter: can't find DT node\n");
-		goto err1;
-	}
-
-	if (of_property_read_u32(np_mpm2, "clock-frequency", &mpm_counter_freq))
-		goto err2;
-
-	if (of_get_address(np_mpm2, 0, NULL, NULL)) {
-		mpm_counter_base = of_iomap(np_mpm2, 0);
-		if (!mpm_counter_base) {
-			pr_err("mpm_counter: cant map counter base\n");
-			goto err2;
+	if (frequency) {
+		ret = of_property_read_u32(node, "clock-frequency", frequency);
+		if (ret)
+			goto fail;
+		if (!*frequency) {
+			ret = -EINVAL;
+			goto fail;
 		}
-	} else
-		goto err2;
-
-	/* qcom,mpm-hr-counter is not mandatory */
-	np_mpm_hr = of_find_compatible_node(NULL, NULL,
-				"qcom,mpm-hr-counter");
-	if (!np_mpm_hr) {
-		pr_info("mpm_hr_counter: can't find DT node\n");
-		return 0;
 	}
-
-	if (of_get_address(np_mpm_hr, 0, NULL, NULL)) {
-		mpm_hr_counter_base = of_iomap(np_mpm_hr, 0);
-		if (!mpm_hr_counter_base) {
-			pr_err("mpm_hr_counter: cant map counter base\n");
-			of_node_put(np_mpm_hr);
-		}
-	} else
-		of_node_put(np_mpm_hr);
-
-	return 0;
-err2:
-	of_node_put(np_mpm2);
-err1:
-	of_node_put(np_imem);
-	return -ENODEV;
+	mapping = ioremap(resource.start, minimum);
+	of_node_put(node);
+	return mapping ?: ERR_PTR(-ENOMEM);
+fail:
+	of_node_put(node);
+	return ERR_PTR(ret);
 }
 
-static void print_boot_stats(void)
+static void boot_stats_unmap(void)
 {
-	pr_info("KPI: Bootloader start count = %u\n",
-		readl_relaxed(&boot_stats->bootloader_start));
-	pr_info("KPI: Bootloader end count = %u\n",
-		readl_relaxed(&boot_stats->bootloader_end));
-	pr_info("KPI: Bootloader load kernel count = %u\n",
-		readl_relaxed(&boot_stats->bootloader_load_boot_end) -
-		readl_relaxed(&boot_stats->bootloader_load_boot_start));
-	pr_info("KPI: Kernel MPM timestamp = %u\n",
-		readl_relaxed(mpm_counter_base));
-	pr_info("KPI: Kernel MPM Clock frequency = %u\n",
-		mpm_counter_freq);
+	unsigned long flags;
+	void __iomem *imem, *mpm, *hr;
+
+	raw_spin_lock_irqsave(&boot_stats_lock, flags);
+	boot_stats_online = false;
+	marker_count = 0;
+	imem = boot_imem;
+	mpm = mpm_counter;
+	hr = mpm_hr_counter;
+	boot_imem = NULL;
+	mpm_counter = NULL;
+	mpm_hr_counter = NULL;
+	raw_spin_unlock_irqrestore(&boot_stats_lock, flags);
+	iounmap(hr);
+	iounmap(mpm);
+	iounmap(imem);
+}
+
+static void boot_stats_import(void)
+{
+	static const char * const names[][3] = {
+		{ "M - APPSBL Boot Load Start - ", "M - APPSBL Boot Load End - ", "D - APPSBL Boot Load Time - " },
+		{ "M - APPSBL Vendor Boot Load Start - ", "M - APPSBL Vendor Boot Load End - ",
+		  "D - APPSBL Vendor Boot Load Time - " },
+		{ "M - APPSBL Init Boot Load Start - ", "M - APPSBL Init Boot Load End - ",
+		  "D - APPSBL Init Load Time - " },
+	};
+	unsigned long flags;
+	u32 first, last;
+	unsigned int i;
+
+	raw_spin_lock_irqsave(&boot_stats_lock, flags);
+	boot_marker_record_locked("M - APPSBL Start - ", readl_relaxed(boot_imem));
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		first = readl_relaxed(boot_imem + (2 + i * 2) * sizeof(u32));
+		if (!first)
+			continue;
+		last = readl_relaxed(boot_imem + (3 + i * 2) * sizeof(u32));
+		boot_marker_record_locked(names[i][0], first);
+		boot_marker_record_locked(names[i][1], last);
+		boot_marker_record_locked(names[i][2], (u32)(last - first));
+	}
+	boot_marker_record_locked("M - APPSBL End - ", readl_relaxed(boot_imem + sizeof(u32)));
+	raw_spin_unlock_irqrestore(&boot_stats_lock, flags);
 }
 
 static int __init boot_stats_init(void)
 {
 	int ret;
 
-	ret = mpm_parse_dt();
-	if (ret < 0)
-		return -ENODEV;
-
-	print_boot_stats();
-	if (boot_marker_enabled()) {
-		ret = init_bootkpi();
-		if (ret) {
-			pr_err("boot_stats: BootKPI init failed %d\n");
-			return ret;
-		}
-#ifdef CONFIG_MSM_BOOT_TIME_MARKER
-		set_bootloader_stats();
-#endif
-	} else {
-		iounmap(boot_stats);
-		iounmap(mpm_counter_base);
-		if (mpm_hr_counter_base)
-			iounmap(mpm_hr_counter_base);
+	static_assert(sizeof(struct boot_stats) == 32);
+	boot_imem = boot_stats_map("qcom,msm-imem-boot_stats", sizeof(struct boot_stats), NULL);
+	if (IS_ERR(boot_imem)) {
+		ret = PTR_ERR(boot_imem);
+		boot_imem = NULL;
+		return ret;
 	}
-
-	return 0;
+	mpm_counter = boot_stats_map("qcom,mpm2-sleep-counter", sizeof(u32), &mpm_frequency);
+	if (IS_ERR(mpm_counter)) {
+		ret = PTR_ERR(mpm_counter);
+		mpm_counter = NULL;
+		goto unmap;
+	}
+	mpm_hr_counter = boot_stats_map("qcom,mpm-hr-counter", 16, NULL);
+	if (IS_ERR(mpm_hr_counter)) {
+		ret = PTR_ERR(mpm_hr_counter);
+		mpm_hr_counter = NULL;
+		if (ret != -ENOENT)
+			goto unmap;
+	}
+	boot_stats_online = true;
+	pr_info("KPI: Bootloader start count = %u\n", readl_relaxed(boot_imem));
+	pr_info("KPI: Bootloader end count = %u\n", readl_relaxed(boot_imem + 4));
+	pr_info("KPI: Bootloader load kernel count = %u\n",
+		readl_relaxed(boot_imem + 12) - readl_relaxed(boot_imem + 8));
+	pr_info("KPI: Kernel MPM timestamp = %u\n", readl_relaxed(mpm_counter));
+	pr_info("KPI: Kernel MPM Clock frequency = %u\n", mpm_frequency);
+	boot_stats_import();
+	ret = register_pm_notifier(&bootkpi_pm_nb);
+	if (ret)
+		goto unmap;
+	bootkpi_obj = kobject_create_and_add("boot_kpi", kernel_kobj);
+	if (!bootkpi_obj) {
+		ret = -ENOMEM;
+		goto unregister;
+	}
+	ret = sysfs_create_group(bootkpi_obj, &bootkpi_group);
+	if (!ret)
+		return 0;
+	kobject_put(bootkpi_obj);
+unregister:
+	unregister_pm_notifier(&bootkpi_pm_nb);
+unmap:
+	boot_stats_unmap();
+	return ret;
 }
 module_init(boot_stats_init);
 
 static void __exit boot_stats_exit(void)
 {
-	if (boot_marker_enabled()) {
-		exit_bootkpi();
-		iounmap(boot_stats);
-		iounmap(mpm_counter_base);
-		if (mpm_hr_counter_base)
-			iounmap(mpm_hr_counter_base);
-	}
+	sysfs_remove_group(bootkpi_obj, &bootkpi_group);
+	kobject_put(bootkpi_obj);
+	unregister_pm_notifier(&bootkpi_pm_nb);
+	boot_stats_unmap();
 }
-module_exit(boot_stats_exit)
+module_exit(boot_stats_exit);
 
-MODULE_DESCRIPTION("MSM boot stats info driver");
+MODULE_DESCRIPTION("Qualcomm bootloader statistics and boot KPI markers");
 MODULE_LICENSE("GPL v2");

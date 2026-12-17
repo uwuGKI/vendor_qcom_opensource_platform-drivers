@@ -7,39 +7,42 @@
 #include <linux/module.h>
 #include <trace/hooks/epoch.h>
 
-static u64 suspend_ns;
-static u64 suspend_cycles;
-static u64 resume_cycles;
-
 static void msm_show_suspend_epoch_val(void *data, u64 ns, u64 cycles)
 {
-	suspend_ns = ns;
-	suspend_cycles = cycles;
-	pr_info("suspend ns:%17llu      suspend cycles:%17llu\n",
-						suspend_ns, suspend_cycles);
+	pr_info("suspend ns:%17llu      suspend cycles:%17llu\n", ns, cycles);
 }
 
 static void msm_show_resume_epoch_val(void *data, u64 cycles)
 {
-	resume_cycles = cycles;
-	pr_info("resume cycles:%17llu\n", resume_cycles);
+	pr_info("resume cycles:%17llu\n", cycles);
 }
 
 static int __init msm_show_epoch_init(void)
 {
-	register_trace_android_vh_show_suspend_epoch_val(
-					msm_show_suspend_epoch_val, NULL);
-	register_trace_android_vh_show_resume_epoch_val(
-					msm_show_resume_epoch_val, NULL);
+	int ret;
 
-	return 0;
+	ret = register_trace_android_vh_show_suspend_epoch_val(
+					msm_show_suspend_epoch_val, NULL);
+	if (ret)
+		return ret;
+	ret = register_trace_android_vh_show_resume_epoch_val(
+					msm_show_resume_epoch_val, NULL);
+	if (ret) {
+		unregister_trace_android_vh_show_suspend_epoch_val(
+					msm_show_suspend_epoch_val, NULL);
+		tracepoint_synchronize_unregister();
+	}
+	return ret;
 }
 
-#if IS_MODULE(CONFIG_SHOW_SUSPEND_EPOCH)
+static void __exit msm_show_epoch_exit(void)
+{
+	unregister_trace_android_vh_show_suspend_epoch_val(msm_show_suspend_epoch_val, NULL);
+	unregister_trace_android_vh_show_resume_epoch_val(msm_show_resume_epoch_val, NULL);
+	tracepoint_synchronize_unregister();
+}
 module_init(msm_show_epoch_init);
-#else
-pure_initcall(msm_show_epoch_init);
-#endif
+module_exit(msm_show_epoch_exit);
 
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. show epoch values driver");
 MODULE_LICENSE("GPL v2");
