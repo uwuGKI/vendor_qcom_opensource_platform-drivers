@@ -110,7 +110,7 @@ static void qrtr_mhi_of_parse(struct mhi_device *mhi_dev,
 	u32 dev_id, nid;
 	int rc;
 
-	*net_id = QRTR_EP_NET_ID_AUTO;
+	*net_id = QRTR_EP_NID_AUTO;
 
 	np = of_find_compatible_node(np, NULL, "qcom,qrtr-mhi");
 	if (!np)
@@ -151,7 +151,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 
 	qrtr_mhi_of_parse(mhi_dev, &net_id, &rt);
 
-	rc = qrtr_endpoint_register(&qdev->ep, net_id, rt, NULL);
+	rc = qrtr_endpoint_register(&qdev->ep, net_id);
 	if (rc)
 		return rc;
 
