@@ -2,382 +2,304 @@
 /*
  * Copyright (c) 2015-2016, 2018, 2021 The Linux Foundation. All rights reserved.
  * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2026 Aston kernel contributors.
  */
 
-#include <linux/module.h>
-#include <linux/kernel.h>
-#include <linux/of.h>
 #include <linux/cpu.h>
-#include <linux/sysfs.h>
-#include <linux/kobject.h>
-#include <linux/slab.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/kobject.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/sysfs.h>
 
-/* pmu event max value */
-#define PMU_EVENT_MAX			0x1F
+#define CHD_PMU_MAX 0x1f
+#define CHD_PMU_SHIFT 4
+#define CHD_PMU_MASK (CHD_PMU_MAX << CHD_PMU_SHIFT)
+#define CHD_ENABLE BIT(1)
 
-#define PMU_MUX_OFFSET			4
-#define PMU_MUX_MASK_BITS		0xF
-#define ENABLE_OFFSET			1
-#define ENABLE_MASK_BITS		0x1
+struct core_hang_cpu {
+	phys_addr_t threshold;
+	phys_addr_t config;
+	u32 saved;
+};
 
-#define _VAL(z)			(z##_MASK_BITS << z##_OFFSET)
-#define _VALUE(_val, z)		(_val<<(z##_OFFSET))
-#define _WRITE(x, y, z)		(((~(_VAL(z))) & y) | _VALUE(x, z))
-#define _GET_BITS(_val, z)	((_val>>(z##_OFFSET)) & z##_MASK_BITS)
-
-#define MODULE_NAME	"msm_hang_detect"
-#define MAX_SYSFS_LEN 12
-
-#define MAX_CHD_PERCPU_INFO_ARGS	2
-
-struct hang_detect {
-	phys_addr_t threshold[NR_CPUS];
-	phys_addr_t config[NR_CPUS];
-	uint32_t pmu_event_sel;
+struct core_hang {
 	struct kobject kobj;
+	struct device *dev;
+	struct mutex lock;
+	cpumask_t cpus;
+	struct core_hang_cpu cpu[NR_CPUS];
 };
 
-/* interface for exporting attributes */
-struct core_hang_attribute {
-	struct attribute        attr;
-	ssize_t (*show)(struct kobject *kobj, struct attribute *attr,
-			char *buf);
-	size_t (*store)(struct kobject *kobj, struct attribute *attr,
-			const char *buf, size_t count);
-};
-
-#define CORE_HANG_ATTR(_name, _mode, _show, _store)	\
-	struct core_hang_attribute hang_attr_##_name =	\
-			__ATTR(_name, _mode, _show, _store)
-
-#define to_core_hang_dev(kobj) \
-	container_of(kobj, struct hang_detect, kobj)
-
-#define to_core_attr(_attr) \
-	container_of(_attr, struct core_hang_attribute, attr)
-
-/*
- * On the kernel command line specify core_hang_detect.enable=1
- * to enable the core hang detect module.
- * By default core hang detect is turned on
- */
 static int enable = 1;
 module_param(enable, int, 0444);
+MODULE_PARM_DESC(enable, "Expose core hang detector configuration");
 
-static ssize_t attr_show(struct kobject *kobj, struct attribute *attr,
-				char *buf)
+static int core_hang_read(struct core_hang *hang, bool threshold, u32 *value)
 {
-	struct core_hang_attribute *core_attr = to_core_attr(attr);
-	ssize_t ret = -EIO;
+	struct core_hang_cpu *cpu = &hang->cpu[cpumask_first(&hang->cpus)];
+	int ret;
 
-	if (core_attr->show)
-		ret = core_attr->show(kobj, attr, buf);
-
+	mutex_lock(&hang->lock);
+	ret = qcom_scm_io_readl(threshold ? cpu->threshold : cpu->config, value);
+	mutex_unlock(&hang->lock);
 	return ret;
 }
 
-static ssize_t attr_store(struct kobject *kobj, struct attribute *attr,
-				const char *buf, size_t count)
+static int core_hang_update(struct core_hang *hang, bool threshold, u32 mask, u32 value)
 {
-	struct core_hang_attribute *core_attr = to_core_attr(attr);
-	ssize_t ret = -EIO;
+	struct core_hang_cpu *info;
+	phys_addr_t address;
+	int cpu, failed_cpu, ret, rollback;
 
-	if (core_attr->store)
-		ret = core_attr->store(kobj, attr, buf, count);
-
+	mutex_lock(&hang->lock);
+	/* Capture every old value before any CPU register is changed. */
+	for_each_cpu(cpu, &hang->cpus) {
+		info = &hang->cpu[cpu];
+		address = threshold ? info->threshold : info->config;
+		ret = qcom_scm_io_readl(address, &info->saved);
+		if (ret)
+			goto out;
+	}
+	for_each_cpu(cpu, &hang->cpus) {
+		info = &hang->cpu[cpu];
+		address = threshold ? info->threshold : info->config;
+		ret = qcom_scm_io_writel(address, (info->saved & ~mask) | (value & mask));
+		if (ret)
+			goto restore;
+	}
+	ret = 0;
+	goto out;
+restore:
+	failed_cpu = cpu;
+	/* A failed SCM call may have changed the failing register as well. */
+	for_each_cpu(cpu, &hang->cpus) {
+		if (cpu > failed_cpu)
+			break;
+		info = &hang->cpu[cpu];
+		address = threshold ? info->threshold : info->config;
+		rollback = qcom_scm_io_writel(address, info->saved);
+		if (rollback)
+			dev_err(hang->dev, "CPU%d register %pa restore failed: %d\n",
+				cpu, &address, rollback);
+	}
+out:
+	mutex_unlock(&hang->lock);
 	return ret;
 }
 
-static const struct sysfs_ops core_sysfs_ops = {
-	.show	= attr_show,
-	.store	= attr_store,
-};
-
-static struct kobj_type core_ktype = {
-	.sysfs_ops	= &core_sysfs_ops,
-};
-
-static ssize_t show_threshold(struct kobject *kobj, struct attribute *attr,
-				char *buf)
+static ssize_t threshold_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	struct hang_detect *device =  to_core_hang_dev(kobj);
-	u32 threshold_val;
+	struct core_hang *hang = container_of(kobj, struct core_hang, kobj);
+	u32 value;
+	int ret = core_hang_read(hang, true, &value);
 
-	if (qcom_scm_io_readl(device->threshold[0], &threshold_val)) {
-		pr_err("%s: Failed to get threshold for core0\n", __func__);
-		return -EIO;
-	}
-
-	return scnprintf(buf, MAX_SYSFS_LEN, "0x%x\n", threshold_val);
+	return ret ? ret : sysfs_emit(buf, "0x%x\n", value);
 }
 
-static size_t store_threshold(struct kobject *kobj, struct attribute *attr,
-				const char *buf, size_t count)
+static ssize_t threshold_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buf, size_t count)
 {
-	struct hang_detect *hang_dev = to_core_hang_dev(kobj);
-	uint32_t threshold_val;
-	int ret, cpu;
+	struct core_hang *hang = container_of(kobj, struct core_hang, kobj);
+	u32 value;
+	int ret;
 
-	ret = kstrtouint(buf, 0, &threshold_val);
-	if (ret < 0)
+	ret = kstrtou32(buf, 0, &value);
+	if (ret)
 		return ret;
-
-	if (threshold_val == 0)
+	if (!value)
 		return -EINVAL;
-
-	for_each_possible_cpu(cpu) {
-		if (!hang_dev->threshold[cpu])
-			continue;
-
-		if (qcom_scm_io_writel(hang_dev->threshold[cpu],
-					threshold_val)) {
-			pr_err("%s: Failed to set threshold for core%d\n",
-					__func__, cpu);
-			return -EIO;
-		}
-	}
-
-	return count;
-}
-CORE_HANG_ATTR(threshold, 0644, show_threshold, store_threshold);
-
-static ssize_t show_pmu_event_sel(struct kobject *kobj, struct attribute *attr,
-			char *buf)
-{
-	struct hang_detect *hang_device = to_core_hang_dev(kobj);
-
-	return scnprintf(buf, MAX_SYSFS_LEN, "0x%x\n",
-			hang_device->pmu_event_sel);
+	ret = core_hang_update(hang, true, U32_MAX, value);
+	return ret ? ret : count;
 }
 
-static size_t store_pmu_event_sel(struct kobject *kobj, struct attribute *attr,
-			const char *buf, size_t count)
+static ssize_t pmu_event_sel_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	int  cpu, ret;
-	uint32_t pmu_event_sel, reg_value;
-	struct hang_detect *hang_dev = to_core_hang_dev(kobj);
+	struct core_hang *hang = container_of(kobj, struct core_hang, kobj);
+	u32 value;
+	int ret = core_hang_read(hang, false, &value);
 
-	ret = kstrtouint(buf, 0, &pmu_event_sel);
-	if (ret < 0)
+	return ret ? ret : sysfs_emit(buf, "0x%x\n", (value & CHD_PMU_MASK) >> CHD_PMU_SHIFT);
+}
+
+static ssize_t pmu_event_sel_store(struct kobject *kobj, struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct core_hang *hang = container_of(kobj, struct core_hang, kobj);
+	u32 value;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &value);
+	if (ret)
 		return ret;
-
-	if (pmu_event_sel > PMU_EVENT_MAX)
+	if (value > CHD_PMU_MAX)
 		return -EINVAL;
-
-	for_each_possible_cpu(cpu) {
-		if (!hang_dev->config[cpu])
-			continue;
-
-		if (qcom_scm_io_readl(hang_dev->config[cpu], &reg_value)) {
-			pr_err("%s: Failed to get pmu config for core%d\n",
-					__func__, cpu);
-			return -EIO;
-		}
-		if (qcom_scm_io_writel(hang_dev->config[cpu],
-			_WRITE(pmu_event_sel, reg_value, PMU_MUX))) {
-			pr_err("%s: Failed to set pmu event for core%d\n",
-					__func__, cpu);
-			return -EIO;
-		}
-	}
-
-	hang_dev->pmu_event_sel = pmu_event_sel;
-	return count;
-}
-CORE_HANG_ATTR(pmu_event_sel, 0644, show_pmu_event_sel, store_pmu_event_sel);
-
-static ssize_t show_enable(struct kobject *kobj, struct attribute *attr,
-				char *buf)
-{
-	u32 enabled;
-	struct hang_detect *hang_dev = to_core_hang_dev(kobj);
-
-	if (qcom_scm_io_readl(hang_dev->config[0], &enabled)) {
-		pr_err("%s: Failed to get pmu config for core0\n", __func__);
-		return -EIO;
-	}
-	enabled = _GET_BITS(enabled, ENABLE);
-
-	return scnprintf(buf, MAX_SYSFS_LEN, "%u\n", enabled);
+	ret = core_hang_update(hang, false, CHD_PMU_MASK, value << CHD_PMU_SHIFT);
+	return ret ? ret : count;
 }
 
-static size_t store_enable(struct kobject *kobj, struct attribute *attr,
-				const char *buf, size_t count)
+static ssize_t enable_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	struct hang_detect *hang_dev = to_core_hang_dev(kobj);
-	uint32_t reg_value;
-	int cpu, ret;
+	struct core_hang *hang = container_of(kobj, struct core_hang, kobj);
+	u32 value;
+	int ret = core_hang_read(hang, false, &value);
+
+	return ret ? ret : sysfs_emit(buf, "%u\n", !!(value & CHD_ENABLE));
+}
+
+static ssize_t enable_store(struct kobject *kobj, struct kobj_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct core_hang *hang = container_of(kobj, struct core_hang, kobj);
 	bool enabled;
+	int ret;
 
 	ret = kstrtobool(buf, &enabled);
-	if (ret < 0)
-		return -EINVAL;
-
-	for_each_possible_cpu(cpu) {
-		if (!hang_dev->config[cpu])
-			continue;
-
-		if (qcom_scm_io_readl(hang_dev->config[cpu], &reg_value)) {
-			pr_err("%s: Failed to get pmu event for core%d\n",
-					__func__, cpu);
-			return -EIO;
-		}
-		if (qcom_scm_io_writel(hang_dev->config[cpu],
-			_WRITE(enabled, reg_value, ENABLE))) {
-			pr_err("%s: Failed to set enable for core%d\n",
-					__func__, cpu);
-			return -EIO;
-		}
-	}
-
-	return count;
+	if (ret)
+		return ret;
+	ret = core_hang_update(hang, false, CHD_ENABLE, enabled ? CHD_ENABLE : 0);
+	return ret ? ret : count;
 }
-CORE_HANG_ATTR(enable, 0644, show_enable, store_enable);
 
-static struct attribute *hang_attrs[] = {
-	&hang_attr_threshold.attr,
-	&hang_attr_pmu_event_sel.attr,
-	&hang_attr_enable.attr,
+static struct kobj_attribute threshold_attr = __ATTR_RW(threshold);
+static struct kobj_attribute pmu_event_sel_attr = __ATTR_RW(pmu_event_sel);
+static struct kobj_attribute enable_attr = __ATTR_RW(enable);
+static struct attribute *core_hang_attrs[] = {
+	&threshold_attr.attr,
+	&pmu_event_sel_attr.attr,
+	&enable_attr.attr,
 	NULL
 };
+ATTRIBUTE_GROUPS(core_hang);
 
-static struct attribute_group hang_attr_group = {
-	.attrs = hang_attrs,
-};
-
-static const struct of_device_id msm_hang_detect_table[] = {
-	{ .compatible = "qcom,core-hang-detect" },
-	{},
-};
-
-static int msm_hang_detect_probe(struct platform_device *pdev)
+static void core_hang_release(struct kobject *kobj)
 {
-	struct device_node *node = pdev->dev.of_node;
-	struct hang_detect *hang_det = NULL;
-	int ret, cluster_cpu_count = 0;
-	int cpu, num_cpu, entry, num_chd_entry;
-	const char *name;
-	u32 fw_cluster_id;
-	struct of_phandle_args chd_entry;
+	struct core_hang *hang = container_of(kobj, struct core_hang, kobj);
 
-	if (!pdev->dev.of_node || !enable)
+	put_device(hang->dev);
+	kfree(hang);
+}
+
+static const struct kobj_type core_hang_type = {
+	.sysfs_ops = &kobj_sysfs_ops,
+	.default_groups = core_hang_groups,
+	.release = core_hang_release,
+};
+
+static int core_hang_parse(struct core_hang *hang, const char **label)
+{
+	struct device_node *node = hang->dev->of_node;
+	struct of_phandle_args args;
+	u32 cluster;
+	bool cluster_found = false;
+	int count, entry, cpu, other, ret;
+
+	ret = of_property_read_string(node, "label", label);
+	if (ret)
+		return ret;
+	if (!**label || strchr(*label, '/'))
+		return -EINVAL;
+	if (of_find_property(node, "cluster-id", NULL)) {
+		ret = of_property_read_u32(node, "cluster-id", &cluster);
+		if (ret)
+			return ret;
+		for_each_possible_cpu(cpu)
+			if (topology_physical_package_id(cpu) == cluster)
+				cluster_found = true;
+		if (!cluster_found)
+			return -EINVAL;
+	}
+	count = of_property_count_u32_elems(node, "qcom,chd-percpu-info");
+	if (count <= 0 || count % 3)
+		return -EINVAL;
+	for (entry = 0; entry < count / 3; entry++) {
+		ret = of_parse_phandle_with_fixed_args(node, "qcom,chd-percpu-info", 2, entry, &args);
+		if (ret)
+			return ret;
+		cpu = of_cpu_node_to_id(args.np);
+		of_node_put(args.np);
+		/* The reference binding may also describe CPUs absent on this SKU. */
+		if (cpu < 0)
+			continue;
+		if (cpu >= nr_cpu_ids || !cpu_possible(cpu) || cpumask_test_cpu(cpu, &hang->cpus) ||
+		    !args.args[0] || !args.args[1] || args.args[0] == args.args[1] ||
+		    !IS_ALIGNED(args.args[0], sizeof(u32)) || !IS_ALIGNED(args.args[1], sizeof(u32)))
+			return -EINVAL;
+		for_each_cpu(other, &hang->cpus)
+			if (hang->cpu[other].threshold == args.args[0] ||
+			    hang->cpu[other].config == args.args[0] ||
+			    hang->cpu[other].threshold == args.args[1] ||
+			    hang->cpu[other].config == args.args[1])
+				return -EINVAL;
+		hang->cpu[cpu].threshold = args.args[0];
+		hang->cpu[cpu].config = args.args[1];
+		cpumask_set_cpu(cpu, &hang->cpus);
+	}
+	return cpumask_equal(&hang->cpus, cpu_possible_mask) ? 0 : -EINVAL;
+}
+
+static int core_hang_probe(struct platform_device *pdev)
+{
+	struct core_hang *hang;
+	struct device *root;
+	const char *label;
+	int ret;
+
+	if (!enable)
 		return -ENODEV;
-
-	hang_det = devm_kzalloc(&pdev->dev,
-			sizeof(struct hang_detect), GFP_KERNEL);
-
-	if (!hang_det)
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	hang = kzalloc(sizeof(*hang), GFP_KERNEL);
+	if (!hang)
 		return -ENOMEM;
-
-	name = of_get_property(node, "label", NULL);
-	if (!name) {
-		pr_err("%s: Can't get label property\n", __func__);
-		return -EINVAL;
+	hang->dev = get_device(&pdev->dev);
+	mutex_init(&hang->lock);
+	kobject_init(&hang->kobj, &core_hang_type);
+	ret = core_hang_parse(hang, &label);
+	if (ret)
+		goto put;
+	root = bus_get_dev_root(&cpu_subsys);
+	if (!root) {
+		ret = -EPROBE_DEFER;
+		goto put;
 	}
-
-	ret = of_property_read_u32(node, "cluster-id", &fw_cluster_id);
-	if (ret) {
-		pr_err("%s: Missing cluster-id.\n", __func__);
-	} else {
-
-		for_each_possible_cpu(cpu) {
-			if (topology_physical_package_id(cpu)
-					== fw_cluster_id) {
-				cluster_cpu_count++;
-				break;
-			}
-		}
-
-		if (cluster_cpu_count == 0) {
-			pr_err("%s: Unable to find any CPU for cluster:%d\n",
-					__func__, fw_cluster_id);
-			return -EINVAL;
-		}
-
-	}
-
-	num_chd_entry =
-		of_count_phandle_with_args(node, "qcom,chd-percpu-info", NULL);
-	if (num_chd_entry <= 0) {
-		pr_err("%s: Failed to get qcom,chd-percpu-info DT property\n",
-				__func__);
-		return -EINVAL;
-	}
-	num_chd_entry /= (MAX_CHD_PERCPU_INFO_ARGS + 1);
-
-	for (entry = 0, num_cpu = 0; entry < num_chd_entry; entry++) {
-		ret = of_parse_phandle_with_fixed_args(node, "qcom,chd-percpu-info",
-					MAX_CHD_PERCPU_INFO_ARGS, entry, &chd_entry);
-		if (ret) {
-			pr_err("%s: Failed to get qcom,chd-percpu-info DT list: entry %d\n",
-					__func__, entry);
-			return -EINVAL;
-		}
-
-		/* Adding only entries who's cpu nodes are available */
-		cpu = of_cpu_node_to_id(chd_entry.np);
-		if (cpu >= 0) {
-			hang_det->threshold[cpu] = chd_entry.args[0];
-			hang_det->config[cpu] = chd_entry.args[1];
-			num_cpu++;
-		}
-		of_node_put(chd_entry.np);
-	}
-
-	if (num_cpu != nr_cpu_ids) {
-		pr_err("%s: Unable to find enough data for CPUs: %d != %d\n",
-				__func__, num_cpu, nr_cpu_ids);
-		return -EINVAL;
-	}
-
-	ret = kobject_init_and_add(&hang_det->kobj, &core_ktype,
-			&cpu_subsys.dev_root->kobj, "%s_%s",
-			"hang_detect", name);
-	if (ret) {
-		pr_err("%s: Error in creation kobject_add\n", __func__);
-		goto out_put_kobj;
-	}
-
-	ret = sysfs_create_group(&hang_det->kobj, &hang_attr_group);
-	if (ret) {
-		pr_err("%s: Error in creation sysfs_create_group\n", __func__);
-		goto out_del_kobj;
-	}
-
-	platform_set_drvdata(pdev, hang_det);
+	ret = kobject_add(&hang->kobj, &root->kobj, "hang_detect_%s", label);
+	put_device(root);
+	if (ret)
+		goto put;
+	platform_set_drvdata(pdev, hang);
 	return 0;
-
-out_del_kobj:
-	kobject_del(&hang_det->kobj);
-out_put_kobj:
-	kobject_put(&hang_det->kobj);
-
-	return ret;
+put:
+	kobject_put(&hang->kobj);
+	return dev_err_probe(&pdev->dev, ret, "cannot initialize core hang detector\n");
 }
 
-static int msm_hang_detect_remove(struct platform_device *pdev)
+static void core_hang_remove(struct platform_device *pdev)
 {
-	struct hang_detect *hang_det = platform_get_drvdata(pdev);
+	struct core_hang *hang = platform_get_drvdata(pdev);
 
-	platform_set_drvdata(pdev, NULL);
-	sysfs_remove_group(&hang_det->kobj, &hang_attr_group);
-	kobject_del(&hang_det->kobj);
-	kobject_put(&hang_det->kobj);
-	return 0;
+	kobject_del(&hang->kobj);
+	kobject_put(&hang->kobj);
 }
 
-static struct platform_driver msm_hang_detect_driver = {
-	.probe = msm_hang_detect_probe,
-	.remove = msm_hang_detect_remove,
+static const struct of_device_id core_hang_match[] = {
+	{ .compatible = "qcom,core-hang-detect" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, core_hang_match);
+
+static struct platform_driver core_hang_driver = {
+	.probe = core_hang_probe,
+	.remove = core_hang_remove,
 	.driver = {
-		.name = MODULE_NAME,
-		.of_match_table = msm_hang_detect_table,
+		.name = "msm_hang_detect",
+		.of_match_table = core_hang_match,
 	},
 };
+module_platform_driver(core_hang_driver);
 
-module_platform_driver(msm_hang_detect_driver);
-
-MODULE_DESCRIPTION("MSM Core Hang Detect Driver");
+MODULE_DESCRIPTION("Qualcomm core hang detector configuration");
 MODULE_LICENSE("GPL v2");
