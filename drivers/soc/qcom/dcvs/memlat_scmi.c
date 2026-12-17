@@ -12,7 +12,7 @@
 #include <linux/errno.h>
 #include <linux/platform_device.h>
 
-extern int cpucp_memlat_init(struct scmi_device *sdev);
+#include "memlat.h"
 
 static int scmi_memlat_probe(struct scmi_device *sdev)
 {

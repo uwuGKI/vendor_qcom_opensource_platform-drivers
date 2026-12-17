@@ -1,3 +1,10 @@
+#include <linux/cpu.h>
+static inline struct kobject *__k618_cpu_subsys_kobj(void)
+{
+	struct device *d = bus_get_dev_root(&cpu_subsys);
+	if (d) { put_device(d); return &d->kobj; }
+	return kernel_kobj;
+}
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
@@ -24,6 +31,7 @@
 #include <linux/mutex.h>
 #include <linux/cpu.h>
 #include <linux/spinlock.h>
+#include <linux/rculist.h>
 #include <linux/perf_event.h>
 #include <linux/cpuidle.h>
 #include <trace/events/power.h>
@@ -31,6 +39,7 @@
 #include <soc/qcom/pmu_lib.h>
 #include <soc/qcom/qcom_llcc_pmu.h>
 #include <linux/perf/arm_pmu.h>
+#include <asm/smp_plat.h>
 
 #define MAX_PMU_EVS	QCOM_PMU_MAX_EVS
 #define INVALID_ID	0xFF
@@ -72,8 +81,10 @@ static bool pmu_long_counter;
 static int cpuhp_state;
 static struct scmi_protocol_handle *ph;
 static const struct scmi_pmu_vendor_ops *ops;
+static DEFINE_MUTEX(pmu_scmi_lock);
+static struct scmi_device *pmu_scmi_owner;
 static LIST_HEAD(idle_notif_list);
-static DEFINE_SPINLOCK(idle_list_lock);
+static DEFINE_MUTEX(idle_list_lock);
 static struct cpucp_hlos_map cpucp_map[MAX_CPUCP_EVT];
 static struct kobject pmu_kobj;
 static bool pmu_counters_enabled = true;
@@ -120,12 +131,13 @@ static inline bool is_event_shared(struct event_data *ev)
 #define CYCLE_COUNTER_ID 0x11
 static inline u64 cached_count_value(struct event_data *ev, u64 event_cached_count, bool amu)
 {
-	struct arm_pmu *cpu_pmu = container_of(ev->pevent->pmu, struct arm_pmu, pmu);
+	struct arm_pmu *cpu_pmu;
 
 	if (amu)
 		return event_cached_count;
+	cpu_pmu = container_of(ev->pevent->pmu, struct arm_pmu, pmu);
 
-	if (cpu_pmu->pmuver >= ID_AA64DFR0_PMUVER_8_5)
+	if (cpu_pmu->pmuver >= 6)
 		event_cached_count |= (pmu_long_counter ? BIT(63) : GENMASK(63, 31));
 	else {
 		if (ev->event_id == CYCLE_COUNTER_ID)
@@ -418,13 +430,13 @@ int qcom_pmu_idle_register(struct qcom_pmu_notif_node *idle_node)
 	if (!idle_node || !idle_node->idle_cb)
 		return -EINVAL;
 
-	spin_lock(&idle_list_lock);
+	mutex_lock(&idle_list_lock);
 	list_for_each_entry(tmp_node, &idle_notif_list, node)
 		if (tmp_node->idle_cb == idle_node->idle_cb)
 			goto out;
-	list_add_tail(&idle_node->node, &idle_notif_list);
+	list_add_tail_rcu(&idle_node->node, &idle_notif_list);
 out:
-	spin_unlock(&idle_list_lock);
+	mutex_unlock(&idle_list_lock);
 	return 0;
 }
 EXPORT_SYMBOL(qcom_pmu_idle_register);
@@ -437,15 +449,18 @@ int qcom_pmu_idle_unregister(struct qcom_pmu_notif_node *idle_node)
 	if (!idle_node || !idle_node->idle_cb)
 		return ret;
 
-	spin_lock(&idle_list_lock);
+	mutex_lock(&idle_list_lock);
 	list_for_each_entry(tmp_node, &idle_notif_list, node) {
 		if (tmp_node->idle_cb == idle_node->idle_cb) {
-			list_del(&tmp_node->node);
+			list_del_rcu(&tmp_node->node);
 			ret = 0;
 			break;
 		}
 	}
-	spin_unlock(&idle_list_lock);
+	/* Re-registration must wait until the old readers have left the node. */
+	if (!ret)
+		synchronize_rcu();
+	mutex_unlock(&idle_list_lock);
 	return ret;
 }
 EXPORT_SYMBOL(qcom_pmu_idle_unregister);
@@ -455,6 +470,7 @@ static int events_caching_enable(void)
 	int ret = 0;
 	unsigned int enable = 1;
 
+	lockdep_assert_held(&pmu_scmi_lock);
 	if (!qcom_pmu_inited)
 		return -EPROBE_DEFER;
 
@@ -466,13 +482,14 @@ static int events_caching_enable(void)
 	return ret;
 }
 
-static int configure_cpucp_map(cpumask_t mask)
+static int __configure_cpucp_map(cpumask_t mask)
 {
 	struct event_data *event;
 	int i, cpu, ret = 0, cid;
 	u8 pmu_map[MAX_NUM_CPUS][MAX_CPUCP_EVT];
 	struct cpu_data *cpu_data;
 
+	lockdep_assert_held(&pmu_scmi_lock);
 	if (!qcom_pmu_inited)
 		return -EPROBE_DEFER;
 
@@ -486,6 +503,8 @@ static int configure_cpucp_map(cpumask_t mask)
 	 */
 	memset(pmu_map, INVALID_ID, MAX_NUM_CPUS * MAX_CPUCP_EVT);
 	for_each_cpu(cpu, &mask) {
+		if (phys_cpu[cpu] >= MAX_NUM_CPUS)
+			return -ERANGE;
 		cpu_data = per_cpu(cpu_ev_data, cpu);
 		for (i = 0; i < cpu_data->num_evs; i++) {
 			event = &cpu_data->events[i];
@@ -500,6 +519,16 @@ static int configure_cpucp_map(cpumask_t mask)
 
 	ret = ops->set_pmu_map(ph, pmu_map);
 
+	return ret;
+}
+
+static int configure_cpucp_map(cpumask_t mask)
+{
+	int ret;
+
+	mutex_lock(&pmu_scmi_lock);
+	ret = __configure_cpucp_map(mask);
+	mutex_unlock(&pmu_scmi_lock);
 	return ret;
 }
 
@@ -534,8 +563,10 @@ static void qcom_pmu_idle_enter_notif(void *unused, int *state,
 	pmu_data.num_evs = cnt;
 
 	/* send snapshot of pmu data to all registered idle clients */
-	list_for_each_entry(idle_node, &idle_notif_list, node)
+	rcu_read_lock();
+	list_for_each_entry_rcu(idle_node, &idle_notif_list, node)
 		idle_node->idle_cb(&pmu_data, dev->cpu, *state);
+	rcu_read_unlock();
 }
 
 static void qcom_pmu_idle_exit_notif(void *unused, int state,
@@ -756,6 +787,7 @@ static void delete_events(void)
 		cpuhp_remove_state_nocalls(cpuhp_state);
 	unregister_trace_android_vh_cpu_idle_enter(qcom_pmu_idle_enter_notif, NULL);
 	unregister_trace_android_vh_cpu_idle_exit(qcom_pmu_idle_exit_notif, NULL);
+	tracepoint_synchronize_unregister();
 	cpu_pm_unregister_notifier(&memlat_event_pm_nb);
 	for_each_possible_cpu(cpu) {
 		cpu_data = per_cpu(cpu_ev_data, cpu);
@@ -875,48 +907,70 @@ static void load_pmu_counters(void)
 	pr_info("Enabled all perf counters\n");
 }
 
-static void get_mpidr_cpu(void *cpu)
+static void rimps_pmu_release(void *private)
 {
-	u64 mpidr = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
+	struct scmi_device *sdev = private;
+	unsigned int disable = 0;
 
-	*((uint32_t *)cpu) = MPIDR_AFFINITY_LEVEL(mpidr, 1);
+	mutex_lock(&pmu_scmi_lock);
+	if (pmu_scmi_owner == sdev) {
+		if (ops && pmu_base)
+			ops->set_cache_enable(ph, &disable);
+		ops = NULL;
+		ph = NULL;
+		pmu_scmi_owner = NULL;
+	}
+	mutex_unlock(&pmu_scmi_lock);
 }
 
 int rimps_pmu_init(struct scmi_device *sdev)
 {
-	int ret = 0;
-	uint32_t cpu, pcpu;
+	const struct scmi_pmu_vendor_ops *new_ops;
+	struct scmi_protocol_handle *new_ph;
+	unsigned int cpu;
+	int ret;
 
 	if (!sdev || !sdev->handle)
 		return -EINVAL;
+	if (!READ_ONCE(qcom_pmu_inited))
+		return -EPROBE_DEFER;
+	new_ops = sdev->handle->devm_protocol_get(sdev, SCMI_PMU_PROTOCOL, &new_ph);
+	if (IS_ERR(new_ops))
+		return PTR_ERR(new_ops);
 
-	ops = sdev->handle->devm_protocol_get(sdev, SCMI_PMU_PROTOCOL, &ph);
-	if (IS_ERR(ops)) {
-		ret = PTR_ERR(ops);
-		ops = NULL;
-		return ret;
+	cpus_read_lock();
+	mutex_lock(&pmu_scmi_lock);
+	if (pmu_scmi_owner) {
+		ret = -EBUSY;
+		goto unlock;
 	}
-
 	for_each_possible_cpu(cpu) {
-		smp_call_function_single(cpu, get_mpidr_cpu,
-							 &pcpu, true);
-		phys_cpu[cpu] = pcpu;
+		u64 mpidr = cpu_logical_map(cpu);
+
+		if (mpidr == INVALID_HWID || MPIDR_AFFINITY_LEVEL(mpidr, 1) >= MAX_NUM_CPUS) {
+			ret = -ERANGE;
+			goto unlock;
+		}
+		phys_cpu[cpu] = MPIDR_AFFINITY_LEVEL(mpidr, 1);
 	}
-	/*
-	 * If communication with cpucp doesn't succeed here the device memory
-	 * will be de-allocated. Make ops NULL to avoid further scmi calls.
-	 */
-	ret = configure_cpucp_map(*cpu_possible_mask);
-	if (ret < 0) {
+	ops = new_ops;
+	ph = new_ph;
+	ret = __configure_cpucp_map(*cpu_possible_mask);
+	if (!ret)
+		ret = events_caching_enable();
+	if (ret) {
 		ops = NULL;
+		ph = NULL;
+	} else {
+		pmu_scmi_owner = sdev;
+	}
+unlock:
+	mutex_unlock(&pmu_scmi_lock);
+	cpus_read_unlock();
+	if (ret)
 		return ret;
-	}
-
-	ret = events_caching_enable();
-	if (ret < 0)
-		ops = NULL;
-
-	return ret;
+	/* Runs before devm_protocol_get releases the protocol and its module. */
+	return devm_add_action_or_reset(&sdev->dev, rimps_pmu_release, sdev);
 }
 EXPORT_SYMBOL(rimps_pmu_init);
 
@@ -1041,30 +1095,25 @@ static ssize_t store_enable_counters(struct kobject *kobj,
 static ssize_t show_enable_trace(struct kobject *kobj,
 				    struct attribute *attr, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%u\n", pmu_enable_trace);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(pmu_enable_trace));
 }
 
 static ssize_t store_enable_trace(struct kobject *kobj,
-				     struct attribute *attr, const char *buf,
-				     size_t count)
+				 struct attribute *attr, const char *buf,
+				 size_t count)
 {
 	unsigned int var;
 	int ret;
 
-	if (!ops)
-		return -ENODEV;
-
 	ret = kstrtouint(buf, 10, &var);
-	if (ret < 0)
+	if (ret)
 		return ret;
-
-	ret = ops->set_enable_trace(ph, &var);
-	if (ret < 0)
-		return ret;
-
-	pmu_enable_trace = var;
-
-	return count;
+	mutex_lock(&pmu_scmi_lock);
+	ret = ops ? ops->set_enable_trace(ph, &var) : -ENODEV;
+	if (!ret)
+		WRITE_ONCE(pmu_enable_trace, var);
+	mutex_unlock(&pmu_scmi_lock);
+	return ret ? ret : count;
 }
 
 PMU_ATTR_RW(enable_counters);
@@ -1104,9 +1153,11 @@ static const struct sysfs_ops pmu_sysfs_ops = {
 	.store	= attr_store,
 };
 
+static const struct attribute_group __k618_pmu_settings_attr_grp = { .attrs = pmu_settings_attr };
+static const struct attribute_group *__k618_pmu_settings_attr_grps[] = { &__k618_pmu_settings_attr_grp, NULL };
 static struct kobj_type pmu_settings_ktype = {
 	.sysfs_ops	= &pmu_sysfs_ops,
-	.default_attrs	= pmu_settings_attr,
+	.default_groups = __k618_pmu_settings_attr_grps,
 
 };
 
@@ -1158,7 +1209,7 @@ skip_pmu:
 	}
 
 	ret = kobject_init_and_add(&pmu_kobj, &pmu_settings_ktype,
-				   &cpu_subsys.dev_root->kobj, "pmu_lib");
+				   __k618_cpu_subsys_kobj(), "pmu_lib");
 	if (ret < 0) {
 		dev_err(dev, "failed to init pmu counters kobj: %d\n", ret);
 		kobject_put(&pmu_kobj);
