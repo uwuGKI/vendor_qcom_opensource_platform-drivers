@@ -1704,7 +1704,7 @@ static int __init adspsleepmon_init(void)
 		goto cdev_bail;
 	}
 
-	me->class = class_create(THIS_MODULE, "adspsleepmon");
+	me->class = class_create("adspsleepmon");
 
 	if (IS_ERR(me->class)) {
 		pr_err("Failed to create a class\n");

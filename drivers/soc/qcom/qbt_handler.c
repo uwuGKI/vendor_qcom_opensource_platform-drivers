@@ -913,8 +913,7 @@ static int qbt_dev_register(struct qbt_drvdata *drvdata)
 		goto err_cdev_add;
 	}
 
-	drvdata->qbt_class = class_create(THIS_MODULE,
-					   drvdata->qbt_node);
+	drvdata->qbt_class = class_create(drvdata->qbt_node);
 	if (IS_ERR(drvdata->qbt_class)) {
 		ret = PTR_ERR(drvdata->qbt_class);
 		pr_err("class_create failed %d\n", ret);
