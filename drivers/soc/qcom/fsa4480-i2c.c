@@ -1251,7 +1251,7 @@ err_data:
 	return rc;
 }
 
-static int fsa4480_remove(struct i2c_client *i2c)
+static void fsa4480_remove(struct i2c_client *i2c)
 {
 	#ifdef OPLUS_ARCH_EXTENDS
 	/*add for 3rd protocal stack notifier*/
@@ -1263,7 +1263,7 @@ static int fsa4480_remove(struct i2c_client *i2c)
 			(struct fsa4480_priv *)i2c_get_clientdata(i2c);
 
 	if (!fsa_priv)
-		return -EINVAL;
+		return;
 
 	#ifdef OPLUS_ARCH_EXTENDS
 	/*add for 3rd protocal stack notifier*/
@@ -1302,7 +1302,7 @@ static int fsa4480_remove(struct i2c_client *i2c)
 	#endif /* OPLUS_ARCH_EXTENDS */
 	dev_set_drvdata(&i2c->dev, NULL);
 
-	return 0;
+	return;
 }
 
 #ifdef OPLUS_ARCH_EXTENDS
