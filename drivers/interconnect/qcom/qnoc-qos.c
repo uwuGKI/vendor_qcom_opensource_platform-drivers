@@ -66,4 +66,5 @@ const struct qcom_icc_noc_ops qcom_qnoc4_ops = {
 };
 EXPORT_SYMBOL(qcom_qnoc4_ops);
 
+MODULE_DESCRIPTION("Qualcomm Kalama Interconnect driver");
 MODULE_LICENSE("GPL v2");
