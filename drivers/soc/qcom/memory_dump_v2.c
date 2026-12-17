@@ -1,3 +1,5 @@
+#include <linux/platform_device.h>
+#include <linux/vmalloc.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2014-2017, 2019-2021, The Linux Foundation. All rights reserved.
