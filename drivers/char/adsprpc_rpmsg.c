@@ -177,28 +177,40 @@ bail:
  * for rpmsg channel in the respective domain. The wait in this
  * function is done only for CDSP, Audio and Sensors Daemons.
  */
+int fastrpc_is_transport_up(int cid)
+{
+	if (!VALID_FASTRPC_CID(cid))
+		return 0;
+	return atomic_read(&rpmsg_session_control[cid].is_rpmsg_ch_up);
+}
+
 int fastrpc_wait_for_transport_interrupt(int cid,
 					unsigned int flags)
 {
 	struct frpc_transport_session_control *transport_session_control = NULL;
-	int err = 0;
+	long wrc = 0;
 
 	/*
-	 * The flags which are applicable only for daemons are checked.
-	 * Dynamic PDs will fail and return immediately if the
-	 * remote subsystem is not up.
+	 * Do not block indefinitely or allow premature hyp_assign_phys if the
+	 * remote subsystem RPMSG channel is not up yet.
 	 */
+	if (!VALID_FASTRPC_CID(cid))
+		return -ECHRNG;
+	transport_session_control = &rpmsg_session_control[cid];
+	if (atomic_read(&transport_session_control->is_rpmsg_ch_up))
+		return 0;
 	if (flags == FASTRPC_INIT_ATTACH || flags == FASTRPC_INIT_ATTACH_SENSORS
 		|| flags == FASTRPC_INIT_CREATE_STATIC) {
-		transport_session_control = &rpmsg_session_control[cid];
-		ADSPRPC_DEBUG("Thread waiting for cid %d rpmsg channel", cid);
-		err = wait_event_interruptible(transport_session_control->wait_for_rpmsg_ch,
-				atomic_read(&transport_session_control->is_rpmsg_ch_up));
-		ADSPRPC_DEBUG("Thread received signal for cid %d rpmsg channel (interrupted %d)",
-			cid, err);
+		wrc = wait_event_interruptible_timeout(
+				transport_session_control->wait_for_rpmsg_ch,
+				atomic_read(&transport_session_control->is_rpmsg_ch_up),
+				msecs_to_jiffies(2000));
+		if (wrc <= 0)
+			return (wrc == 0) ? -ENOTCONN : (int)wrc;
+		return 0;
 	}
 
-	return err;
+	return -ENOTCONN;
 }
 
 int fastrpc_transport_send(int cid, void *rpc_msg, uint32_t rpc_msg_size, bool trusted_vm)
