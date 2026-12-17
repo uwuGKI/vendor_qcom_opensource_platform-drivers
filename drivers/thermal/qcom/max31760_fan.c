@@ -429,7 +429,7 @@ static int max31760_remove(struct i2c_client *client)
 	return 0;
 }
 
-static int max31760_probe(struct i2c_client *client, const struct i2c_device_id *id)
+static int max31760_probe(struct i2c_client *client)
 {
 	int ret = 0;
 	struct max31760_data *pdata;
