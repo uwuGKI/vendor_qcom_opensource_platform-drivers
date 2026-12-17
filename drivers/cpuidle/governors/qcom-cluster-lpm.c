@@ -7,6 +7,7 @@
 #include <linux/cpu.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/hrtimer.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -19,16 +20,17 @@
 #include <linux/tick.h>
 #include <linux/time64.h>
 
-#if defined(_TRACE_HOOK_PM_DOMAIN_H)
 #include <trace/hooks/pm_domain.h>
-#endif
 
 #define CREATE_TRACE_POINTS
 #include "trace-cluster-lpm.h"
 #include "qcom-lpm.h"
 
 LIST_HEAD(cluster_dev_list);
+static bool cluster_driver_registered;
+static bool pm_domain_trace_registered;
 
+#if defined(_TRACE_HOOK_PM_DOMAIN_H)
 static struct lpm_cluster *to_cluster(struct generic_pm_domain *genpd)
 {
 	struct lpm_cluster *cluster_gov;
@@ -39,6 +41,7 @@ static struct lpm_cluster *to_cluster(struct generic_pm_domain *genpd)
 
 	return NULL;
 }
+#endif
 
 /**
  * clusttimer_fn() - Will be executed when cluster prediction timer expires
@@ -258,7 +261,7 @@ static void cluster_power_down(struct lpm_cluster *cluster_gov)
 
 	cluster_gov->entry_time = cluster_gov->now;
 	cluster_gov->entry_idx = idx;
-	trace_cluster_pred_select(genpd->state_idx, genpd->next_wakeup,
+	trace_cluster_pred_select(genpd->state_idx, cluster_gov->next_wakeup,
 				  0, cluster_gov->predicted, cluster_gov->next_wakeup);
 	if (idx >= genpd->state_count - 1) {
 		clear_cpu_predict_history();
@@ -338,7 +341,7 @@ static int cluster_power_cb(struct notifier_block *nb,
  *			    which are in online for this cluster domain.
  * @cluster_gov: Targeted cluster's lpm data structure
  */
-ktime_t get_cluster_sleep_time(struct lpm_cluster *cluster_gov)
+static ktime_t get_cluster_sleep_time(struct lpm_cluster *cluster_gov)
 {
 	int cpu;
 	ktime_t next_wakeup, next_cpu_wakeup;
@@ -407,7 +410,8 @@ static void android_vh_allow_domain_state(void *unused,
 {
 	struct lpm_cluster *cluster_gov = to_cluster(genpd);
 
-	if (!cluster_gov)
+	if (!cluster_gov || idx >= cluster_gov->genpd->state_count ||
+	    idx >= MAX_CLUSTER_STATES)
 		return;
 
 	*allow = cluster_gov->state_allowed[idx];
@@ -416,18 +420,24 @@ static void android_vh_allow_domain_state(void *unused,
 
 static void lpm_cluster_gov_remove(struct platform_device *pdev)
 {
-	struct generic_pm_domain *genpd = pd_to_genpd(pdev->dev.pm_domain);
-	struct lpm_cluster *cluster_gov = to_cluster(genpd);
+	struct lpm_cluster *cluster_gov = platform_get_drvdata(pdev);
 
 	if (!cluster_gov)
 		return;
 
+	cluster_gov->initialized = false;
+	list_del_init(&cluster_gov->list);
+	hrtimer_cancel(&cluster_gov->histtimer);
 	pm_runtime_disable(&pdev->dev);
-	cluster_gov->genpd->flags &= ~GENPD_FLAG_MIN_RESIDENCY;
+	if (cluster_gov->notifier_registered) {
+		dev_pm_genpd_remove_notifier(cluster_gov->dev);
+		cluster_gov->notifier_registered = false;
+	}
 	remove_cluster_sysfs_nodes(cluster_gov);
-	dev_pm_genpd_remove_notifier(cluster_gov->dev);
-	list_del(&cluster_gov->list);
-
+	if (cluster_gov->min_residency_flag_added) {
+		cluster_gov->genpd->flags &= ~GENPD_FLAG_MIN_RESIDENCY;
+		cluster_gov->min_residency_flag_added = false;
+	}
 }
 
 static int lpm_cluster_gov_probe(struct platform_device *pdev)
@@ -445,31 +455,51 @@ static int lpm_cluster_gov_probe(struct platform_device *pdev)
 	spin_lock_init(&cluster_gov->lock);
 	cluster_gov->dev = &pdev->dev;
 	cluster_gov->pred_wakeup = KTIME_MAX;
-	pm_runtime_enable(&pdev->dev);
-	hrtimer_setup(&cluster_gov->histtimer, clusttimer_fn, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL);
-	cluster_gov->genpd = pd_to_genpd(cluster_gov->dev->pm_domain);
-	cluster_gov->genpd_nb.notifier_call = cluster_power_cb;
-	cluster_gov->genpd->flags |= GENPD_FLAG_MIN_RESIDENCY;
-	ret = dev_pm_genpd_add_notifier(cluster_gov->dev,
-					&cluster_gov->genpd_nb);
-	if (ret) {
-		pm_runtime_disable(&pdev->dev);
-		return ret;
-	}
+	if (!pdev->dev.pm_domain)
+		return -EPROBE_DEFER;
 
-	if (create_cluster_sysfs_nodes(cluster_gov)) {
-		pm_runtime_disable(&pdev->dev);
-		return ret;
-	}
-
-	list_add_tail(&cluster_gov->list, &cluster_dev_list);
-	cluster_gov->initialized = true;
+	cluster_gov->genpd = pd_to_genpd(pdev->dev.pm_domain);
+	if (!cluster_gov->genpd ||
+	    !cluster_gov->genpd->state_count ||
+	    cluster_gov->genpd->state_count > MAX_CLUSTER_STATES)
+		return -EINVAL;
 
 	for (i = 0; i < cluster_gov->genpd->state_count; i++)
 		cluster_gov->state_allowed[i] = true;
 
+	pm_runtime_enable(&pdev->dev);
+	hrtimer_setup(&cluster_gov->histtimer, clusttimer_fn, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
+	cluster_gov->genpd_nb.notifier_call = cluster_power_cb;
+	cluster_gov->min_residency_flag_added =
+		!(cluster_gov->genpd->flags & GENPD_FLAG_MIN_RESIDENCY);
+	cluster_gov->genpd->flags |= GENPD_FLAG_MIN_RESIDENCY;
+	ret = dev_pm_genpd_add_notifier(cluster_gov->dev,
+					&cluster_gov->genpd_nb);
+	if (ret)
+		goto probe_fail;
+	cluster_gov->notifier_registered = true;
+
+	ret = create_cluster_sysfs_nodes(cluster_gov);
+	if (ret)
+		goto probe_fail;
+
+	cluster_gov->initialized = true;
+	list_add_tail(&cluster_gov->list, &cluster_dev_list);
+	platform_set_drvdata(pdev, cluster_gov);
+
 	return 0;
+
+probe_fail:
+	if (cluster_gov->notifier_registered) {
+		dev_pm_genpd_remove_notifier(cluster_gov->dev);
+		cluster_gov->notifier_registered = false;
+	}
+	remove_cluster_sysfs_nodes(cluster_gov);
+	if (cluster_gov->min_residency_flag_added)
+		cluster_gov->genpd->flags &= ~GENPD_FLAG_MIN_RESIDENCY;
+	pm_runtime_disable(&pdev->dev);
+	return ret;
 }
 
 static const struct of_device_id qcom_cluster_lpm[] = {
@@ -489,18 +519,37 @@ static struct platform_driver qcom_cluster_lpm_driver = {
 
 static void cluster_gov_disable(void)
 {
+	if (pm_domain_trace_registered) {
 #if defined(_TRACE_HOOK_PM_DOMAIN_H)
-	unregister_trace_android_vh_allow_domain_state(android_vh_allow_domain_state, NULL);
+		unregister_trace_android_vh_allow_domain_state(
+				android_vh_allow_domain_state, NULL);
 #endif
-	platform_driver_unregister(&qcom_cluster_lpm_driver);
+		pm_domain_trace_registered = false;
+	}
+	if (cluster_driver_registered) {
+		platform_driver_unregister(&qcom_cluster_lpm_driver);
+		cluster_driver_registered = false;
+	}
 }
 
-static void cluster_gov_enable(void)
+static int cluster_gov_enable(void)
 {
+	int ret;
+
 #if defined(_TRACE_HOOK_PM_DOMAIN_H)
-	register_trace_android_vh_allow_domain_state(android_vh_allow_domain_state, NULL);
+	ret = register_trace_android_vh_allow_domain_state(
+			android_vh_allow_domain_state, NULL);
+	if (ret)
+		return ret;
+	pm_domain_trace_registered = true;
 #endif
-	platform_driver_register(&qcom_cluster_lpm_driver);
+	ret = platform_driver_register(&qcom_cluster_lpm_driver);
+	if (ret) {
+		cluster_gov_disable();
+		return ret;
+	}
+	cluster_driver_registered = true;
+	return 0;
 }
 
 struct cluster_governor gov_ops = {
@@ -511,6 +560,7 @@ struct cluster_governor gov_ops = {
 
 void qcom_cluster_lpm_governor_deinit(void)
 {
+	cluster_gov_disable();
 	unregister_cluster_governor_ops(&gov_ops);
 }
 

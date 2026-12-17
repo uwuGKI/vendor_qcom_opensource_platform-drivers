@@ -25,6 +25,7 @@ struct qcom_cluster_node {
 	struct kobj_attribute disable_attr;
 	struct attribute_group *attr_group;
 	struct attribute **attrs;
+	bool group_created;
 };
 
 struct history_lpm {
@@ -45,6 +46,7 @@ struct lpm_cpu {
 	int enable;
 	int last_idx;
 	struct notifier_block nb;
+	bool qos_notifier_registered;
 	struct cpuidle_driver *drv;
 	struct cpuidle_device *dev;
 	ktime_t next_wakeup;
@@ -94,11 +96,13 @@ struct lpm_cluster {
 	spinlock_t lock;
 	bool predicted;
 	bool initialized;
+	bool notifier_registered;
+	bool min_residency_flag_added;
 };
 
 struct cluster_governor {
 	void (*select)(struct lpm_cpu *cpu_gov);
-	void (*enable)(void);
+	int (*enable)(void);
 	void (*disable)(void);
 	void (*reflect)(void);
 };
