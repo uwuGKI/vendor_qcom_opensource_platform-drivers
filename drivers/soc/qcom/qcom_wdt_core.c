@@ -1044,3 +1044,5 @@ EXPORT_SYMBOL(qcom_wdt_register);
 
 MODULE_DESCRIPTION("QCOM Watchdog Driver Core");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

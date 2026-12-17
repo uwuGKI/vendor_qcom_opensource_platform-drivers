@@ -56,3 +56,5 @@ module_scmi_driver(scmi_plh_drv);
 MODULE_SOFTDEP("pre: plh_vendor");
 MODULE_DESCRIPTION("ARM SCMI PLH driver");
 MODULE_LICENSE("GPL");
+
+MODULE_IMPORT_NS("DMA_BUF");

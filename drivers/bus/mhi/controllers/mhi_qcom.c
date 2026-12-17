@@ -1386,3 +1386,5 @@ module_exit(mhi_qcom_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_ALIAS("MHI_CORE");
 MODULE_DESCRIPTION("MHI Host Driver");
+
+MODULE_IMPORT_NS("DMA_BUF");

@@ -914,3 +914,5 @@ module_exit(qcom_dcvs_exit);
 
 MODULE_DESCRIPTION("QCOM DCVS Driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

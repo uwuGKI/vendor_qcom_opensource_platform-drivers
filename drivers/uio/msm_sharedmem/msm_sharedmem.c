@@ -293,3 +293,5 @@ module_init(msm_sharedmem_init);
 module_exit(msm_sharedmem_exit);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

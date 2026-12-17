@@ -1802,3 +1802,5 @@ module_init(adspsleepmon_init);
 module_exit(adspsleepmon_exit);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

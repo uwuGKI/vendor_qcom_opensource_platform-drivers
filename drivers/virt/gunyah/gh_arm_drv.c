@@ -19,3 +19,5 @@ module_exit(gh_arm_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Gunyah ARM64 Driver");
+
+MODULE_IMPORT_NS("DMA_BUF");

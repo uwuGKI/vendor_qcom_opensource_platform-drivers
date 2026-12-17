@@ -445,3 +445,5 @@ static void __exit minidump_smem_exit(void)
 module_exit(minidump_smem_exit);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

@@ -1526,3 +1526,5 @@ module_exit(qbt_handler_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. QBT HANDLER");
+
+MODULE_IMPORT_NS("DMA_BUF");

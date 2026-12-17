@@ -345,3 +345,5 @@ module_exit(qcom_llcc_pmu_exit);
 
 MODULE_DESCRIPTION("QCOM LLCC PMU");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

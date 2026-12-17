@@ -1356,3 +1356,5 @@ static void __exit mdm_unregister(void)
 }
 module_exit(mdm_unregister);
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

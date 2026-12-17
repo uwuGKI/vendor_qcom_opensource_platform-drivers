@@ -807,3 +807,5 @@ module_platform_driver(altmode_driver);
 
 MODULE_DESCRIPTION("QTI Type-C Alt Mode over GLINK");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

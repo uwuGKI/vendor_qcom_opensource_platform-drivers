@@ -633,3 +633,5 @@ static void __exit qcom_secure_buffer_exit(void)
 module_exit(qcom_secure_buffer_exit);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

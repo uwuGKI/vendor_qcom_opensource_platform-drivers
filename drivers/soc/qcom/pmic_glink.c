@@ -784,3 +784,5 @@ module_exit(pmic_glink_exit);
 MODULE_DESCRIPTION("QTI PMIC Glink driver");
 MODULE_LICENSE("GPL v2");
 MODULE_ALIAS("qcom,pmic-glink");
+
+MODULE_IMPORT_NS("DMA_BUF");

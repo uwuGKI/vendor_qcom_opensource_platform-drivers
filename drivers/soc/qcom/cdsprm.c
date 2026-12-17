@@ -1816,3 +1816,5 @@ module_init(cdsprm_init);
 module_exit(cdsprm_exit);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

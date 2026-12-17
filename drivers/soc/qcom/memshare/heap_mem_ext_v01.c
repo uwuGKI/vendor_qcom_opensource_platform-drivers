@@ -349,3 +349,5 @@ struct qmi_elem_info mem_query_size_resp_msg_data_v01_ei[] = {
 EXPORT_SYMBOL(mem_query_size_resp_msg_data_v01_ei);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

@@ -2778,3 +2778,5 @@ module_exit(ipa_fmwk_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("IPA HW framework");
+
+MODULE_IMPORT_NS("DMA_BUF");

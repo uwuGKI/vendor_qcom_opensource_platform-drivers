@@ -268,3 +268,5 @@ module_platform_driver(ocp_notifier_driver);
 
 MODULE_DESCRIPTION("QTI Regulator OCP Notifier Driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

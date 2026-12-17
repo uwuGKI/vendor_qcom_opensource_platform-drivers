@@ -2047,3 +2047,5 @@ MODULE_DESCRIPTION("HDCP driver");
 
 module_init(hdcp_module_init);
 module_exit(hdcp_module_exit);
+
+MODULE_IMPORT_NS("DMA_BUF");

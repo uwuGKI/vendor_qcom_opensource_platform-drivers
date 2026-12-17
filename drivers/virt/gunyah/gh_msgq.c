@@ -714,3 +714,5 @@ module_exit(gh_msgq_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Gunyah Message Queue Driver");
+
+MODULE_IMPORT_NS("DMA_BUF");

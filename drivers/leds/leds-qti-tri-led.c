@@ -649,3 +649,5 @@ module_platform_driver(qpnp_tri_led_driver);
 MODULE_DESCRIPTION("QTI TRI_LED driver");
 MODULE_LICENSE("GPL v2");
 MODULE_SOFTDEP("pre: pwm-qti-lpg");
+
+MODULE_IMPORT_NS("DMA_BUF");

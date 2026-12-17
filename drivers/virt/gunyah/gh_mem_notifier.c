@@ -155,3 +155,5 @@ module_exit(gh_mem_notifier_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Gunyah Memory Notifier");
+
+MODULE_IMPORT_NS("DMA_BUF");
