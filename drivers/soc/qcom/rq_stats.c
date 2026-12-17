@@ -1,132 +1,126 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2010-2015, 2017, 2019-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2010-2015, 2017, 2019-2021 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2026 Aston kernel contributors.
  */
 
-#include <linux/init.h>
 #include <linux/cpu.h>
-#include <linux/kobject.h>
-#include <linux/sysfs.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/spinlock.h>
+#include <linux/sysfs.h>
+#include <linux/workqueue.h>
 #include <trace/hooks/sched.h>
 
-#define MAX_LONG_SIZE 24
 #define DEFAULT_DEF_TIMER_JIFFIES 5
 
-struct rq_data {
-	unsigned long def_timer_jiffies;
-	unsigned long def_timer_last_jiffy;
-	int64_t def_start_time;
-	struct attribute_group *attr_group;
-	struct kobject *kobj;
-	struct work_struct def_timer_work;
-};
-
-static struct rq_data rq_info;
+static DEFINE_RAW_SPINLOCK(rq_lock);
+static unsigned long timer_jiffies = DEFAULT_DEF_TIMER_JIFFIES;
+static unsigned long last_jiffy;
+static u64 timer_started;
+static struct kobject *rq_kobj;
 static struct workqueue_struct *rq_wq;
-spinlock_t rq_lock;
 
-static void wakeup_user(void *ignore, void *extra)
+static void rq_notify(struct work_struct *work)
 {
-	unsigned long jiffy_gap;
+	sysfs_notify(rq_kobj, NULL, "def_timer_ms");
+}
+static DECLARE_WORK(rq_notify_work, rq_notify);
 
-	jiffy_gap = jiffies - rq_info.def_timer_last_jiffy;
+static void wakeup_user(void *unused, void *extra)
+{
+	unsigned long flags, now;
 
-	if (jiffy_gap >= rq_info.def_timer_jiffies) {
-		rq_info.def_timer_last_jiffy = jiffies;
-		queue_work(rq_wq, &rq_info.def_timer_work);
+	raw_spin_lock_irqsave(&rq_lock, flags);
+	now = jiffies;
+	if (now - last_jiffy >= timer_jiffies) {
+		last_jiffy = now;
+		queue_work(rq_wq, &rq_notify_work);
 	}
+	raw_spin_unlock_irqrestore(&rq_lock, flags);
 }
 
-static void def_work_fn(struct work_struct *work)
+static ssize_t def_timer_ms_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	/* Notify polling threads on change of value */
-	sysfs_notify(rq_info.kobj, NULL, "def_timer_ms");
+	unsigned long flags;
+	u32 elapsed;
+
+	raw_spin_lock_irqsave(&rq_lock, flags);
+	elapsed = div_u64(ktime_get_ns() - timer_started, NSEC_PER_MSEC);
+	raw_spin_unlock_irqrestore(&rq_lock, flags);
+	return sysfs_emit(buf, "%u\n", elapsed);
 }
 
-static ssize_t show_def_timer_ms(struct kobject *kobj,
-		struct kobj_attribute *attr, char *buf)
+static ssize_t def_timer_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
+				  const char *buf, size_t count)
 {
-	int64_t diff;
-	unsigned int udiff;
+	unsigned long flags;
+	unsigned int milliseconds;
+	int ret;
 
-	diff = ktime_to_ns(ktime_get()) - rq_info.def_start_time;
-	do_div(diff, 1000 * 1000);
-	udiff = (unsigned int) diff;
-
-	return scnprintf(buf, MAX_LONG_SIZE, "%u\n", udiff);
-}
-
-static ssize_t store_def_timer_ms(struct kobject *kobj,
-		struct kobj_attribute *attr, const char *buf, size_t count)
-{
-	unsigned int val = 0;
-
-	if (kstrtouint(buf, 0, &val))
-		return -EINVAL;
-
-	rq_info.def_timer_jiffies = msecs_to_jiffies(val);
-
-	rq_info.def_start_time = ktime_to_ns(ktime_get());
-
+	ret = kstrtouint(buf, 0, &milliseconds);
+	if (ret)
+		return ret;
+	raw_spin_lock_irqsave(&rq_lock, flags);
+	timer_jiffies = msecs_to_jiffies(milliseconds);
+	timer_started = ktime_get_ns();
+	raw_spin_unlock_irqrestore(&rq_lock, flags);
 	return count;
 }
 
 static struct kobj_attribute def_timer_ms_attr =
-	__ATTR(def_timer_ms, 0600, show_def_timer_ms,
-			store_def_timer_ms);
-
-static struct attribute *rq_attrs[] = {
-	&def_timer_ms_attr.attr,
-	NULL,
-};
-
-static struct attribute_group rq_attr_group = {
-	.attrs = rq_attrs,
-};
-
-static int init_rq_attribs(void)
-{
-	int err;
-
-	rq_info.attr_group = &rq_attr_group;
-
-	/* Create /sys/devices/system/cpu/cpu0/rq-stats/... */
-	rq_info.kobj = kobject_create_and_add("rq-stats",
-			&get_cpu_device(0)->kobj);
-	if (!rq_info.kobj)
-		return -ENOMEM;
-
-	err = sysfs_create_group(rq_info.kobj, rq_info.attr_group);
-	if (err)
-		kobject_put(rq_info.kobj);
-	else
-		kobject_uevent(rq_info.kobj, KOBJ_ADD);
-
-	return err;
-}
+	__ATTR(def_timer_ms, 0600, def_timer_ms_show, def_timer_ms_store);
+static struct attribute *rq_attrs[] = { &def_timer_ms_attr.attr, NULL };
+static const struct attribute_group rq_attr_group = { .attrs = rq_attrs };
 
 static int __init msm_rq_stats_init(void)
 {
+	struct device *cpu;
 	int ret;
 
-#ifndef CONFIG_SMP
-	/* Bail out if this is not an SMP Target */
-	return -EPERM;
-#endif
-	rq_wq = create_singlethread_workqueue("rq_stats");
-	WARN_ON(!rq_wq);
-	INIT_WORK(&rq_info.def_timer_work, def_work_fn);
-	spin_lock_init(&rq_lock);
-	rq_info.def_timer_jiffies = DEFAULT_DEF_TIMER_JIFFIES;
-	rq_info.def_timer_last_jiffy = 0;
-	ret = init_rq_attribs();
-
-	register_trace_android_vh_jiffies_update(wakeup_user, NULL);
-
+	if (!IS_ENABLED(CONFIG_SMP))
+		return -EPERM;
+	cpu = get_cpu_device(0);
+	if (!cpu)
+		return -ENODEV;
+	rq_wq = alloc_ordered_workqueue("rq_stats", WQ_MEM_RECLAIM);
+	if (!rq_wq)
+		return -ENOMEM;
+	rq_kobj = kobject_create_and_add("rq-stats", &cpu->kobj);
+	if (!rq_kobj) {
+		ret = -ENOMEM;
+		goto destroy_queue;
+	}
+	ret = sysfs_create_group(rq_kobj, &rq_attr_group);
+	if (ret)
+		goto put_kobj;
+	ret = register_trace_android_vh_jiffies_update(wakeup_user, NULL);
+	if (ret)
+		goto remove_group;
+	kobject_uevent(rq_kobj, KOBJ_ADD);
+	return 0;
+remove_group:
+	sysfs_remove_group(rq_kobj, &rq_attr_group);
+put_kobj:
+	kobject_put(rq_kobj);
+destroy_queue:
+	destroy_workqueue(rq_wq);
 	return ret;
 }
-late_initcall(msm_rq_stats_init);
+module_init(msm_rq_stats_init);
 
-MODULE_DESCRIPTION("QCOM Run Queue Stats");
+static void __exit msm_rq_stats_exit(void)
+{
+	unregister_trace_android_vh_jiffies_update(wakeup_user, NULL);
+	tracepoint_synchronize_unregister();
+	cancel_work_sync(&rq_notify_work);
+	sysfs_remove_group(rq_kobj, &rq_attr_group);
+	kobject_put(rq_kobj);
+	destroy_workqueue(rq_wq);
+}
+module_exit(msm_rq_stats_exit);
+
+MODULE_DESCRIPTION("QCOM jiffies-driven rq-stats notification timer");
 MODULE_LICENSE("GPL v2");

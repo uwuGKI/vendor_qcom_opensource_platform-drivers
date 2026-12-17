@@ -5,6 +5,7 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/cgroup.h>
 #include <linux/msm_sysstats.h>
 #include <linux/percpu.h>
 #include <linux/slab.h>
@@ -18,6 +19,8 @@
 #include <linux/fdtable.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
+#include <linux/nsproxy.h>
+#include <linux/srcu.h>
 
 struct tgid_iter {
 	unsigned int tgid;
@@ -27,8 +30,9 @@ struct tgid_iter {
 static struct genl_family family;
 
 static u64 (*sysstats_kgsl_get_stats)(pid_t pid);
+static DEFINE_MUTEX(kgsl_callback_lock);
+DEFINE_STATIC_SRCU(kgsl_callback_srcu);
 
-static DEFINE_PER_CPU(__u32, sysstats_seqnum);
 #define SYSSTATS_CMD_ATTR_MAX 3
 static const struct nla_policy sysstats_cmd_get_policy[SYSSTATS_CMD_ATTR_MAX + 1] = {
 	[SYSSTATS_TASK_CMD_ATTR_PID]  = { .type = NLA_U32 },
@@ -38,42 +42,33 @@ static const struct nla_policy sysstats_cmd_get_policy[SYSSTATS_CMD_ATTR_MAX + 1
  * The below dummy function is a means to get rid of calling
  * callbacks with out any external sync.
  */
-static u64 sysstats_kgsl_stats(pid_t pid)
-{
-	return 0;
-}
-
 void sysstats_register_kgsl_stats_cb(u64 (*cb)(pid_t pid))
 {
-	sysstats_kgsl_get_stats = cb;
+	mutex_lock(&kgsl_callback_lock);
+	rcu_assign_pointer(sysstats_kgsl_get_stats, cb);
+	synchronize_srcu(&kgsl_callback_srcu);
+	mutex_unlock(&kgsl_callback_lock);
 }
 EXPORT_SYMBOL(sysstats_register_kgsl_stats_cb);
 
 void sysstats_unregister_kgsl_stats_cb(void)
 {
-	sysstats_kgsl_get_stats = sysstats_kgsl_stats;
+	sysstats_register_kgsl_stats_cb(NULL);
 }
 EXPORT_SYMBOL(sysstats_unregister_kgsl_stats_cb);
 
-static int sysstats_pre_doit(const struct genl_ops *ops, struct sk_buff *skb,
-			      struct genl_info *info)
+static u64 get_kgsl_stats(pid_t pid)
 {
-	const struct nla_policy *policy = NULL;
+	u64 (*callback)(pid_t pid);
+	u64 size = 0;
+	int index;
 
-	switch (ops->cmd) {
-	case SYSSTATS_TASK_CMD_GET:
-	case SYSSTATS_PIDS_CMD_GET:
-		policy = sysstats_cmd_get_policy;
-		break;
-	case SYSSTATS_MEMINFO_CMD_GET:
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return nlmsg_validate_deprecated(info->nlhdr, GENL_HDRLEN,
-					 SYSSTATS_CMD_ATTR_MAX, policy,
-					 info->extack);
+	index = srcu_read_lock(&kgsl_callback_srcu);
+	callback = srcu_dereference(sysstats_kgsl_get_stats, &kgsl_callback_srcu);
+	if (callback)
+		size = callback(pid);
+	srcu_read_unlock(&kgsl_callback_srcu, index);
+	return size;
 }
 
 static int send_reply(struct sk_buff *skb, struct genl_info *info)
@@ -96,12 +91,7 @@ static int prepare_reply(struct genl_info *info, u8 cmd, struct sk_buff **skbp,
 	if (!skb)
 		return -ENOMEM;
 
-	if (!info) {
-		int seq = this_cpu_inc_return(sysstats_seqnum) - 1;
-
-		reply = genlmsg_put(skb, 0, seq, &family, 0, cmd);
-	} else
-		reply = genlmsg_put_reply(skb, info, &family, 0, cmd);
+	reply = genlmsg_put_reply(skb, info, &family, 0, cmd);
 	if (reply == NULL) {
 		nlmsg_free(skb);
 		return -EINVAL;
@@ -153,8 +143,12 @@ static struct sighand_struct *sysstats_lock_task_sighand(struct task_struct *tsk
 
 static bool is_system_dmabufheap(struct dma_buf *dmabuf)
 {
+	if (!dmabuf->exp_name)
+		return false;
 	if (!strcmp(dmabuf->exp_name, "qcom,system") ||
 		!strcmp(dmabuf->exp_name, "qcom,system-uncached") ||
+		!strcmp(dmabuf->exp_name, "system") ||
+		!strcmp(dmabuf->exp_name, "system-uncached") ||
 		!strcmp(dmabuf->exp_name, "system-secure") ||
 		!strcmp(dmabuf->exp_name, "qcom,secure-pixel") ||
 		!strcmp(dmabuf->exp_name, "qcom,secure-non-pixel"))
@@ -181,25 +175,23 @@ static unsigned long get_task_unreclaimable_info(struct task_struct *task)
 {
 	struct task_struct *thread;
 	struct files_struct *files;
-	struct files_struct *group_leader_files = NULL;
+	struct files_struct *group_leader_files;
 	unsigned long size = 0;
 	int ret = 0;
 
+	rcu_read_lock();
+	group_leader_files = READ_ONCE(task->group_leader->files);
 	for_each_thread(task, thread) {
-		/* task is already locked don't lock/unlock again. */
-		if (task != thread)
-			task_lock(thread);
-		if (unlikely(!group_leader_files))
-			group_leader_files = task->group_leader->files;
+		task_lock(thread);
 		files = thread->files;
 		if (files && (group_leader_files != files ||
 			thread == task->group_leader))
 			ret = iterate_fd(files, 0, get_dma_info, &size);
-		if (task != thread)
-			task_unlock(thread);
+		task_unlock(thread);
 		if (ret)
 			break;
 	}
+	rcu_read_unlock();
 
 	return size >> PAGE_SHIFT;
 }
@@ -211,33 +203,15 @@ static unsigned long get_system_unreclaimble_info(void)
 
 	rcu_read_lock();
 	for_each_process(task) {
-		task_lock(task);
 		size += get_task_unreclaimable_info(task);
-		task_unlock(task);
 	}
 	rcu_read_unlock();
 
 	/* Account the kgsl information. */
-	size += sysstats_kgsl_get_stats(-1) >> PAGE_SHIFT;
+	size += get_kgsl_stats(-1) >> PAGE_SHIFT;
 
 	return size;
 }
-static char *nla_strdup_cust(const struct nlattr *nla, gfp_t flags)
-{
-	size_t srclen = nla_len(nla);
-	char *src = nla_data(nla), *dst;
-
-	if (srclen > 0 && src[srclen - 1] == '\0')
-		srclen--;
-
-	dst = kmalloc(srclen + 1, flags);
-	if (dst != NULL) {
-		memcpy(dst, src, srclen);
-		dst[srclen] = '\0';
-	}
-	return dst;
-}
-
 static int sysstats_task_cmd_attr_pid(struct genl_info *info)
 {
 	struct sysstats_task *stats;
@@ -291,21 +265,22 @@ static int sysstats_task_cmd_attr_pid(struct genl_info *info)
 		stats->file_rss = K(get_mm_counter(p->mm, MM_FILEPAGES));
 		stats->shmem_rss = K(get_mm_counter(p->mm, MM_SHMEMPAGES));
 		stats->swap_rss = K(get_mm_counter(p->mm, MM_SWAPENTS));
-		stats->unreclaimable = K(get_task_unreclaimable_info(p));
 #undef K
 		task_unlock(p);
 	}
 
-	stats->unreclaimable += sysstats_kgsl_get_stats(stats->pid) >> 10;
+	stats->unreclaimable = get_task_unreclaimable_info(tsk) << (PAGE_SHIFT - 10);
+	stats->unreclaimable += get_kgsl_stats(task_pid_nr(tsk)) >> 10;
 
-	task_cputime(tsk, &utime, &stime);
+	task_cputime_adjusted(tsk, &utime, &stime);
 	stats->utime = div_u64(utime, NSEC_PER_USEC);
 	stats->stime = div_u64(stime, NSEC_PER_USEC);
 
 	if (sysstats_lock_task_sighand(tsk, &flags)) {
 		sig = tsk->signal;
-		stats->cutime = sig->cutime;
-		stats->cstime = sig->cstime;
+		stats->oom_score = sig->oom_score_adj;
+		stats->cutime = div_u64(sig->cutime, NSEC_PER_USEC);
+		stats->cstime = div_u64(sig->cstime, NSEC_PER_USEC);
 		unlock_task_sighand(tsk, &flags);
 	}
 
@@ -317,7 +292,12 @@ static int sysstats_task_cmd_attr_pid(struct genl_info *info)
 			task_active_pid_ns(current)) : 0;
 	rcu_read_unlock();
 
-	strscpy(stats->name, tsk->comm, sizeof(stats->name));
+	{
+		char comm[TASK_COMM_LEN];
+
+		get_task_comm(comm, tsk);
+		strscpy(stats->name, comm, sizeof(stats->name));
+	}
 
 #ifdef CONFIG_CPUSETS
 	css = task_get_css(tsk, cpuset_cgrp_id);
@@ -351,7 +331,7 @@ static struct tgid_iter next_tgid(struct pid_namespace *ns, struct tgid_iter ite
 	rcu_read_lock();
 retry:
 	iter.task = NULL;
-	pid = idr_get_next(&ns->idr, &iter.tgid);
+	pid = find_ge_pid(iter.tgid, ns);
 	if (pid) {
 		iter.tgid = pid_nr_ns(pid, ns);
 		iter.task = pid_task(pid, PIDTYPE_TGID);
@@ -373,27 +353,25 @@ static int sysstats_all_pids_of_name(struct sk_buff *skb, struct netlink_callbac
 	struct nlattr *attr;
 	struct nlattr *nla;
 	struct sysstats_pid *stats;
-	char *comm;
+	const char *comm;
+	char task_comm[TASK_COMM_LEN];
 
-	nla = nla_find(nlmsg_attrdata(cb->nlh, GENL_HDRLEN),
-			nlmsg_attrlen(cb->nlh, GENL_HDRLEN),
-			SYSSTATS_TASK_CMD_ATTR_PIDS_OF_NAME);
+	nla = genl_info_dump(cb)->attrs[SYSSTATS_TASK_CMD_ATTR_PIDS_OF_NAME];
 	if (!nla)
 		goto out;
 
-	comm = nla_strdup_cust(nla, GFP_KERNEL);
-	if (!comm)
-		goto out;
+	comm = nla_data(nla);
 
 	iter.tgid = cb->args[0];
 	iter.task = NULL;
 	for (iter = next_tgid(ns, iter); iter.task;
 			iter.tgid += 1, iter = next_tgid(ns, iter)) {
 
-		if (strcmp(iter.task->comm, comm))
+		get_task_comm(task_comm, iter.task);
+		if (strcmp(task_comm, comm))
 			continue;
 		reply = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
-			cb->nlh->nlmsg_seq, &family, 0, SYSSTATS_PIDS_CMD_GET);
+			cb->nlh->nlmsg_seq, &family, NLM_F_MULTI, SYSSTATS_PIDS_CMD_GET);
 		if (reply == NULL) {
 			put_task_struct(iter.task);
 			break;
@@ -414,7 +392,6 @@ static int sysstats_all_pids_of_name(struct sk_buff *skb, struct netlink_callbac
 		genlmsg_end(skb, reply);
 	}
 	cb->args[0] = iter.tgid;
-	kfree(comm);
 out:
 	return skb->len;
 }
@@ -433,9 +410,7 @@ static int sysstats_task_foreach(struct sk_buff *skb, struct netlink_callback *c
 	short oom_score_max;
 	u32 buf;
 
-	nla = nla_find(nlmsg_attrdata(cb->nlh, GENL_HDRLEN),
-			nlmsg_attrlen(cb->nlh, GENL_HDRLEN),
-			SYSSTATS_TASK_CMD_ATTR_FOREACH);
+	nla = genl_info_dump(cb)->attrs[SYSSTATS_TASK_CMD_ATTR_FOREACH];
 
 	if (!nla)
 		goto out;
@@ -452,13 +427,13 @@ static int sysstats_task_foreach(struct sk_buff *skb, struct netlink_callback *c
 		if (iter.task->flags & PF_KTHREAD)
 			continue;
 
-		oom_score = iter.task->signal->oom_score_adj;
+		oom_score = READ_ONCE(iter.task->signal->oom_score_adj);
 		if ((oom_score < oom_score_min)
 			|| (oom_score > oom_score_max))
 			continue;
 
 		reply = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
-			cb->nlh->nlmsg_seq, &family, 0, SYSSTATS_TASK_CMD_GET);
+			cb->nlh->nlmsg_seq, &family, NLM_F_MULTI, SYSSTATS_TASK_CMD_GET);
 		if (reply == NULL) {
 			put_task_struct(iter.task);
 			break;
@@ -475,7 +450,7 @@ static int sysstats_task_foreach(struct sk_buff *skb, struct netlink_callback *c
 		rcu_read_lock();
 		stats->pid = task_pid_nr_ns(iter.task,
 						task_active_pid_ns(current));
-		stats->oom_score = iter.task->signal->oom_score_adj;
+		stats->oom_score = oom_score;
 		rcu_read_unlock();
 		p = find_lock_task_mm(iter.task);
 		if (p) {
@@ -489,11 +464,10 @@ static int sysstats_task_foreach(struct sk_buff *skb, struct netlink_callback *c
 				K(get_mm_counter(p->mm, MM_SHMEMPAGES));
 			stats->swap_rss =
 				K(get_mm_counter(p->mm, MM_SWAPENTS));
-			stats->unreclaimable =
-				K(get_task_unreclaimable_info(p));
 			task_unlock(p);
 #undef K
 		}
+		stats->unreclaimable = get_task_unreclaimable_info(iter.task) << (PAGE_SHIFT - 10);
 		genlmsg_end(skb, reply);
 	}
 
@@ -567,7 +541,7 @@ static void sysstats_fill_zoneinfo(struct sysstats_mem *stats)
 	}
 	stats->zram_compressed = K(zspages);
 }
-#elif
+#else
 static void sysstats_fill_zoneinfo(struct sysstats_mem *stats)
 {
 }
@@ -610,15 +584,15 @@ static int sysstats_meminfo_user_cmd(struct sk_buff *skb, struct genl_info *info
 	struct nlattr *na;
 	size_t size;
 
-	size = nla_total_size(sizeof(struct sysstats_mem));
+	size = nla_total_size_64bit(sizeof(struct sysstats_mem));
 
 	rc = prepare_reply(info, SYSSTATS_MEMINFO_CMD_NEW, &rep_skb,
 				size);
 	if (rc < 0)
 		goto err;
 
-	na = nla_reserve(rep_skb, SYSSTATS_MEMINFO_TYPE_STATS,
-				sizeof(struct sysstats_mem));
+	na = nla_reserve_64bit(rep_skb, SYSSTATS_MEMINFO_TYPE_STATS,
+				 sizeof(struct sysstats_mem), SYSSTATS_TYPE_NULL);
 	if (na == NULL) {
 		nlmsg_free(rep_skb);
 		rc = -EMSGSIZE;
@@ -638,30 +612,37 @@ err:
 static const struct genl_ops sysstats_ops[] = {
 	{
 		.cmd		= SYSSTATS_TASK_CMD_GET,
-		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+		.validate = GENL_DONT_VALIDATE_STRICT,
 		.doit		= sysstats_task_user_cmd,
 		.dumpit		= sysstats_task_foreach,
 	},
 	{
 		.cmd		= SYSSTATS_MEMINFO_CMD_GET,
-		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+		.validate = GENL_DONT_VALIDATE_STRICT,
 		.doit		= sysstats_meminfo_user_cmd,
 	},
 	{
 		.cmd		= SYSSTATS_PIDS_CMD_GET,
-		.validate	= GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+		.validate	= GENL_DONT_VALIDATE_STRICT,
 		.dumpit		= sysstats_all_pids_of_name,
 	}
 };
 
-static struct genl_family family __ro_after_init = {
+static struct genl_family family = {
 	.name		= SYSSTATS_GENL_NAME,
 	.version	= SYSSTATS_GENL_VERSION,
 	.maxattr	= SYSSTATS_CMD_ATTR_MAX,
 	.module		= THIS_MODULE,
 	.ops		= sysstats_ops,
 	.n_ops		= ARRAY_SIZE(sysstats_ops),
-	.pre_doit	= sysstats_pre_doit,
+	.policy		= sysstats_cmd_get_policy,
+	/*
+	 * 6.18 genl_validate_ops() rejects any op carrying a .validate
+	 * override whose cmd >= resv_start_op (default 0) with -EINVAL.
+	 * All legacy commands keep GENL_DONT_VALIDATE_STRICT, so reserve
+	 * every existing command id for the legacy validation semantics.
+	 */
+	.resv_start_op	= SYSSTATS_PIDS_CMD_NEW + 1,
 };
 
 static int __init sysstats_init(void)
@@ -672,7 +653,6 @@ static int __init sysstats_init(void)
 	if (rc)
 		return rc;
 
-	sysstats_register_kgsl_stats_cb(sysstats_kgsl_stats);
 	pr_info("registered sysstats version %d\n", SYSSTATS_GENL_VERSION);
 	return 0;
 }
@@ -680,9 +660,12 @@ static int __init sysstats_init(void)
 static void __exit sysstats_exit(void)
 {
 	genl_unregister_family(&family);
+	sysstats_unregister_kgsl_stats_cb();
 }
 
 module_init(sysstats_init);
 module_exit(sysstats_exit);
-MODULE_IMPORT_NS(MINIDUMP);
+MODULE_IMPORT_NS("DMA_BUF");
+MODULE_IMPORT_NS("MINIDUMP");
+MODULE_DESCRIPTION("Qualcomm SYSSTATS Generic Netlink memory and process statistics");
 MODULE_LICENSE("GPL v2");
