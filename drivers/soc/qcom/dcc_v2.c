@@ -10,8 +10,10 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/fs.h>
+#include <linux/kref.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/suspend.h>
@@ -160,6 +162,15 @@ struct reg_state {
 	uint32_t		val;
 };
 
+struct dcc_sram_ctx {
+	struct kref		refcount;
+	struct rw_semaphore	rwsem;
+	struct device		*dev;
+	void __iomem		*ram_base;
+	uint32_t		ram_size;
+	bool			alive;
+};
+
 struct dcc_drvdata {
 	void __iomem		*base;
 	uint32_t		reg_size;
@@ -181,6 +192,12 @@ struct dcc_drvdata {
 	char			*sram_node;
 	struct cdev		sram_dev;
 	struct class		*sram_class;
+	struct dcc_sram_ctx	*sram_ctx;
+	dev_t			sram_devno;
+	bool			sram_dev_registered;
+	unsigned int		sysfs_files_created;
+	struct md_region	minidump_region;
+	bool			minidump_region_registered;
 	struct list_head	*cfg_head;
 	uint32_t		*nr_config;
 	uint32_t		nr_link_list;
@@ -1054,13 +1071,23 @@ static ssize_t ap_ns_qad_override_en_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
 	struct dcc_drvdata *drvdata = dev_get_drvdata(dev);
+	uint8_t qad_val;
 
 	if (drvdata->mem_map_ver != DCC_MEM_MAP_VER3) {
 		dev_err(dev, "QAD output is not supported\n");
 		return -EINVAL;
 	}
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", drvdata->qad_output[drvdata->curr_list]);
+	mutex_lock(&drvdata->mutex);
+	if (drvdata->curr_list >= drvdata->nr_link_list) {
+		dev_err(dev, "Select link list to program using curr_list\n");
+		mutex_unlock(&drvdata->mutex);
+		return -EINVAL;
+	}
+	qad_val = drvdata->qad_output[drvdata->curr_list];
+	mutex_unlock(&drvdata->mutex);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", qad_val);
 }
 
 static ssize_t ap_ns_qad_override_en_store(struct device *dev,
@@ -1111,6 +1138,7 @@ static ssize_t hw_trig_show(struct device *dev,
 	struct dcc_drvdata *drvdata = dev_get_drvdata(dev);
 	int ret = 0;
 
+	mutex_lock(&drvdata->mutex);
 	if (drvdata->curr_list >= drvdata->nr_link_list) {
 		dev_err(dev, "Select link list to program using curr_list\n");
 		ret = -EINVAL;
@@ -1121,6 +1149,7 @@ static ssize_t hw_trig_show(struct device *dev,
 			(unsigned int)drvdata->hw_trig[drvdata->curr_list]);
 
 err:
+	mutex_unlock(&drvdata->mutex);
 	return ret;
 }
 
@@ -1166,6 +1195,7 @@ static ssize_t sw_trig_show(struct device *dev,
 	struct dcc_drvdata *drvdata = dev_get_drvdata(dev);
 	int ret = 0;
 
+	mutex_lock(&drvdata->mutex);
 	if (drvdata->curr_list >= drvdata->nr_link_list) {
 		dev_err(dev, "Select link list to program using curr_list\n");
 		ret = -EINVAL;
@@ -1176,6 +1206,7 @@ static ssize_t sw_trig_show(struct device *dev,
 			(unsigned int)drvdata->sw_trig[drvdata->curr_list]);
 
 err:
+	mutex_unlock(&drvdata->mutex);
 	return ret;
 }
 
@@ -1190,6 +1221,7 @@ static ssize_t sw_trig_store(struct device *dev,
 	if ((kstrtoul(buf, 16, &val)) || val > 1)
 		return -EINVAL;
 
+	mutex_lock(&drvdata->mutex);
 	if (drvdata->curr_list >= drvdata->nr_link_list) {
 		dev_err(dev, "Select link list to program using curr_list\n");
 		ret = -EINVAL;
@@ -1203,6 +1235,7 @@ static ssize_t sw_trig_store(struct device *dev,
 
 	ret = size;
 err:
+	mutex_unlock(&drvdata->mutex);
 	return ret;
 }
 static DEVICE_ATTR_RW(sw_trig);
@@ -1406,8 +1439,16 @@ static void dcc_config_reset(struct dcc_drvdata *drvdata)
 					 &drvdata->cfg_head[curr_list], list) {
 			list_del(&entry->list);
 			kfree(entry);
-			drvdata->nr_config[curr_list]--;
 		}
+		drvdata->nr_config[curr_list] = 0;
+		drvdata->configured[curr_list] = false;
+		drvdata->enable[curr_list] = false;
+		drvdata->hw_trig[curr_list] = true;
+		drvdata->sw_trig[curr_list] = false;
+		drvdata->cti_trig[curr_list] = 0;
+		drvdata->qad_output[curr_list] = 0;
+		drvdata->func_type[curr_list] = DCC_FUNC_TYPE_CAPTURE;
+		drvdata->data_sink[curr_list] = DCC_DATA_SINK_SRAM;
 	}
 	drvdata->ram_start = 0;
 	drvdata->ram_cfg = 0;
@@ -1753,6 +1794,7 @@ static const struct device_attribute *dcc_attrs[] = {
 static int dcc_create_files(struct device *dev,
 			    const struct device_attribute **attrs)
 {
+	struct dcc_drvdata *drvdata = dev_get_drvdata(dev);
 	int ret = 0, i;
 
 	for (i = 0; attrs[i] != NULL; i++) {
@@ -1760,10 +1802,34 @@ static int dcc_create_files(struct device *dev,
 		if (ret) {
 			dev_err(dev, "DCC: Couldn't create sysfs attribute: %s\n",
 				attrs[i]->attr.name);
+			while (i-- > 0)
+				device_remove_file(dev, attrs[i]);
+			drvdata->sysfs_files_created = 0;
 			break;
 		}
+		drvdata->sysfs_files_created++;
 	}
 	return ret;
+}
+
+static void dcc_remove_files(struct device *dev,
+			     const struct device_attribute **attrs)
+{
+	struct dcc_drvdata *drvdata = dev_get_drvdata(dev);
+
+	while (drvdata->sysfs_files_created > 0) {
+		unsigned int index = --drvdata->sysfs_files_created;
+
+		device_remove_file(dev, attrs[index]);
+	}
+}
+
+static void dcc_sram_ctx_free(struct kref *ref)
+{
+	struct dcc_sram_ctx *ctx = container_of(ref, struct dcc_sram_ctx,
+						refcount);
+
+	kfree(ctx);
 }
 
 static int dcc_sram_open(struct inode *inode, struct file *file)
@@ -1771,41 +1837,76 @@ static int dcc_sram_open(struct inode *inode, struct file *file)
 	struct dcc_drvdata *drvdata = container_of(inode->i_cdev,
 						   struct dcc_drvdata,
 						   sram_dev);
-	file->private_data = drvdata;
+	struct dcc_sram_ctx *ctx = READ_ONCE(drvdata->sram_ctx);
 
-	return  0;
+	if (!ctx)
+		return -ENODEV;
+
+	down_read(&ctx->rwsem);
+	if (!ctx->alive) {
+		up_read(&ctx->rwsem);
+		return -ENODEV;
+	}
+	kref_get(&ctx->refcount);
+	file->private_data = ctx;
+	up_read(&ctx->rwsem);
+
+	return 0;
+}
+
+static int dcc_sram_release(struct inode *inode, struct file *file)
+{
+	struct dcc_sram_ctx *ctx = file->private_data;
+
+	file->private_data = NULL;
+	if (ctx)
+		kref_put(&ctx->refcount, dcc_sram_ctx_free);
+
+	return 0;
 }
 
 static ssize_t dcc_sram_read(struct file *file, char __user *data,
 			     size_t len, loff_t *ppos)
 {
 	unsigned char *buf;
-	struct dcc_drvdata *drvdata = file->private_data;
+	struct dcc_sram_ctx *ctx = file->private_data;
 	int ret;
 
-	/* EOF check */
-	if (drvdata->ram_size <= *ppos)
-		return 0;
+	if (!ctx)
+		return -ENODEV;
+	if (*ppos < 0)
+		return -EINVAL;
 
-	if ((*ppos + len) < len
-		|| (*ppos + len) > drvdata->ram_size)
-		len = (drvdata->ram_size - *ppos);
+	down_read(&ctx->rwsem);
+	if (!ctx->alive || !ctx->ram_base) {
+		up_read(&ctx->rwsem);
+		return -ENODEV;
+	}
+	if (!len || *ppos >= ctx->ram_size) {
+		up_read(&ctx->rwsem);
+		return 0;
+	}
+	if (len > ctx->ram_size - (size_t)*ppos)
+		len = ctx->ram_size - (size_t)*ppos;
 
 	buf = kzalloc(len, GFP_KERNEL);
-	if (!buf)
+	if (!buf) {
+		up_read(&ctx->rwsem);
 		return -ENOMEM;
+	}
 
-	ret = dcc_sram_memcpy(buf, (drvdata->ram_base + *ppos), len);
+	ret = dcc_sram_memcpy(buf, (ctx->ram_base + *ppos), len);
 	if (ret) {
-		dev_err(drvdata->dev,
-			"Target address or size not aligned with 4 bytes\n");
+		if (ctx->dev)
+			dev_err(ctx->dev,
+				"Target address or size not aligned with 4 bytes\n");
+		up_read(&ctx->rwsem);
 		kfree(buf);
 		return ret;
 	}
+	up_read(&ctx->rwsem);
 
 	if (copy_to_user(data, buf, len)) {
-		dev_err(drvdata->dev,
-			"DCC: Couldn't copy all data to user\n");
 		kfree(buf);
 		return -EFAULT;
 	}
@@ -1820,58 +1921,93 @@ static ssize_t dcc_sram_read(struct file *file, char __user *data,
 static const struct file_operations dcc_sram_fops = {
 	.owner		= THIS_MODULE,
 	.open		= dcc_sram_open,
+	.release	= dcc_sram_release,
 	.read		= dcc_sram_read,
-	.llseek		= no_llseek,
+	.llseek		= noop_llseek,
 };
 
 static int dcc_sram_dev_register(struct dcc_drvdata *drvdata)
 {
 	int ret;
 	struct device *device;
+	struct dcc_sram_ctx *ctx;
 	dev_t dev;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	kref_init(&ctx->refcount);
+	init_rwsem(&ctx->rwsem);
+	ctx->dev = drvdata->dev;
+	ctx->ram_base = drvdata->ram_base;
+	ctx->ram_size = drvdata->ram_size;
+	ctx->alive = true;
+	WRITE_ONCE(drvdata->sram_ctx, ctx);
 
 	ret = alloc_chrdev_region(&dev, 0, 1, drvdata->sram_node);
 	if (ret)
 		goto err_alloc;
+	drvdata->sram_devno = dev;
 
 	cdev_init(&drvdata->sram_dev, &dcc_sram_fops);
 
 	drvdata->sram_dev.owner = THIS_MODULE;
 	ret = cdev_add(&drvdata->sram_dev, dev, 1);
 	if (ret)
-		goto err_cdev_add;
+		goto err_chrdev_region;
 
 	drvdata->sram_class = class_create(drvdata->sram_node);
 	if (IS_ERR(drvdata->sram_class)) {
 		ret = PTR_ERR(drvdata->sram_class);
-		goto err_class_create;
+		goto err_cdev_add;
 	}
 
 	device = device_create(drvdata->sram_class, NULL,
-			       drvdata->sram_dev.dev, drvdata,
+			       drvdata->sram_devno, drvdata,
 			       drvdata->sram_node);
 	if (IS_ERR(device)) {
 		ret = PTR_ERR(device);
-		goto err_dev_create;
+		goto err_class_create;
 	}
+	drvdata->sram_dev_registered = true;
 
 	return 0;
-err_dev_create:
-	class_destroy(drvdata->sram_class);
 err_class_create:
-	cdev_del(&drvdata->sram_dev);
+	class_destroy(drvdata->sram_class);
 err_cdev_add:
-	unregister_chrdev_region(drvdata->sram_dev.dev, 1);
+	cdev_del(&drvdata->sram_dev);
+err_chrdev_region:
+	unregister_chrdev_region(drvdata->sram_devno, 1);
 err_alloc:
+	WRITE_ONCE(drvdata->sram_ctx, NULL);
+	kref_put(&ctx->refcount, dcc_sram_ctx_free);
 	return ret;
 }
 
 static void dcc_sram_dev_deregister(struct dcc_drvdata *drvdata)
 {
-	device_destroy(drvdata->sram_class, drvdata->sram_dev.dev);
+	struct dcc_sram_ctx *ctx;
+
+	if (!drvdata->sram_dev_registered)
+		return;
+
+	ctx = drvdata->sram_ctx;
+	if (ctx) {
+		down_write(&ctx->rwsem);
+		ctx->alive = false;
+		ctx->ram_base = NULL;
+		ctx->dev = NULL;
+		up_write(&ctx->rwsem);
+	}
+
+	device_destroy(drvdata->sram_class, drvdata->sram_devno);
 	class_destroy(drvdata->sram_class);
 	cdev_del(&drvdata->sram_dev);
-	unregister_chrdev_region(drvdata->sram_dev.dev, 1);
+	unregister_chrdev_region(drvdata->sram_devno, 1);
+	WRITE_ONCE(drvdata->sram_ctx, NULL);
+	if (ctx)
+		kref_put(&ctx->refcount, dcc_sram_ctx_free);
+	drvdata->sram_dev_registered = false;
 }
 
 static int dcc_sram_dev_init(struct dcc_drvdata *drvdata)
@@ -1900,32 +2036,45 @@ static void dcc_sram_dev_exit(struct dcc_drvdata *drvdata)
 	dcc_sram_dev_deregister(drvdata);
 }
 
-static int dcc_dt_parse(struct dcc_drvdata *drvdata, struct device_node *np)
+static int dcc_dt_parse(struct dcc_drvdata *drvdata, struct device_node *np,
+			bool is_child, bool *configured)
 {
-	int i, ret = -1;
+	int i, byte_len = 0, ret = 0;
 	const __be32 *prop;
-	uint32_t len, entry, val1, val2, apb_bus;
+	uint32_t count, entry, val1, val2, apb_bus;
 	uint32_t curr_link_list;
 	const char *data_sink;
+	bool has_curr, has_sink, has_qad;
+
+	*configured = false;
+	has_curr = of_property_present(np, "qcom,curr-link-list");
+	prop = of_get_property(np, "qcom,link-list", &byte_len);
+	has_sink = of_property_present(np, "qcom,data-sink");
+	has_qad = of_property_present(np, "qcom,ap-qad-override");
+
+	if (!is_child && !has_curr && !prop && !has_sink && !has_qad)
+		return 0;
 
 	ret = of_property_read_u32(np, "qcom,curr-link-list",
 				&curr_link_list);
 	if (ret)
-		return ret;
+		return -EINVAL;
 
 	if (curr_link_list >= drvdata->nr_link_list) {
 		dev_err(drvdata->dev, "List configuration failed.\n");
-		return ret;
+		return -EINVAL;
 	}
 	drvdata->curr_list = curr_link_list;
 
-	if (of_property_read_bool(np, "qcom,ap-qad-override"))
+	if (has_qad && of_property_read_bool(np, "qcom,ap-qad-override"))
 		drvdata->qad_output[drvdata->curr_list] = 1;
 
 	drvdata->data_sink[curr_link_list] = DCC_DATA_SINK_SRAM;
-	ret = of_property_read_string(np, "qcom,data-sink",
-					&data_sink);
-	if (!ret) {
+	if (has_sink) {
+		ret = of_property_read_string(np, "qcom,data-sink",
+					      &data_sink);
+		if (ret)
+			return -EINVAL;
 		for (i = 0; i < ARRAY_SIZE(str_dcc_data_sink); i++)
 			if (!strcmp(data_sink, str_dcc_data_sink[i])) {
 				drvdata->data_sink[curr_link_list] = i;
@@ -1933,25 +2082,32 @@ static int dcc_dt_parse(struct dcc_drvdata *drvdata, struct device_node *np)
 			}
 
 		if (i == ARRAY_SIZE(str_dcc_data_sink)) {
-			dev_err(drvdata->dev, "Unknown sink type for DCC Using '%s' as data sink\n",
-			str_dcc_data_sink[drvdata->data_sink[curr_link_list]]);
+			dev_err(drvdata->dev, "Unknown sink type '%s' for DCC\n",
+				data_sink);
+			return -EINVAL;
 		}
 	}
 
-	prop = of_get_property(np, "qcom,link-list", &len);
-	if (prop) {
-		len /= sizeof(__be32);
-		i = 0;
-		while (i < len) {
-			entry = be32_to_cpu(prop[i++]);
-			val1 = be32_to_cpu(prop[i++]);
-			val2 = be32_to_cpu(prop[i++]);
-			apb_bus = be32_to_cpu(prop[i++]);
+	if (!prop || byte_len <= 0 || (byte_len % (4 * sizeof(__be32))) != 0) {
+		dev_err(drvdata->dev, "Invalid or incomplete qcom,link-list\n");
+		return -EINVAL;
+	}
 
+	count = byte_len / sizeof(__be32);
+	i = 0;
+	while (i < count) {
+		entry = be32_to_cpu(prop[i++]);
+		val1 = be32_to_cpu(prop[i++]);
+		val2 = be32_to_cpu(prop[i++]);
+		apb_bus = be32_to_cpu(prop[i++]);
+
+		if ((entry == DCC_READ || entry == DCC_WRITE) && apb_bus > 1) {
+			ret = -EINVAL;
+		} else {
 			switch (entry) {
 			case DCC_READ:
 				ret = dcc_config_add(drvdata, val1,
-							val2, apb_bus);
+						     val2, apb_bus);
 				break;
 			case DCC_READ_WRITE:
 				ret = dcc_rd_mod_wr_add(drvdata, val1,
@@ -1959,7 +2115,7 @@ static int dcc_dt_parse(struct dcc_drvdata *drvdata, struct device_node *np)
 				break;
 			case DCC_WRITE:
 				ret = dcc_add_write(drvdata, val1,
-							val2, apb_bus);
+						    val2, apb_bus);
 				break;
 			case DCC_LOOP:
 				ret = dcc_add_loop(drvdata, val1);
@@ -1967,38 +2123,51 @@ static int dcc_dt_parse(struct dcc_drvdata *drvdata, struct device_node *np)
 			default:
 				ret = -EINVAL;
 			}
+		}
 
-			if (ret) {
-				dev_err(drvdata->dev,
-					"DCC init time config failed err:%d\n",
-					ret);
-				break;
-			}
+		if (ret) {
+			dev_err(drvdata->dev,
+				"DCC init time config failed err:%d\n",
+				ret);
+			return ret;
 		}
 	}
-	return ret;
+	*configured = true;
+	return 0;
 }
 
-static void dcc_configure_list(struct dcc_drvdata *drvdata,
-			       struct device_node *np)
+static int dcc_configure_list(struct dcc_drvdata *drvdata,
+			      struct device_node *np)
 {
-	int ret = -1;
+	int ret = 0;
+	bool saw_child = false, any_configured = false, configured = false;
 	struct device_node *link_node = NULL;
 
 	for_each_available_child_of_node(np, link_node) {
-		ret = dcc_dt_parse(drvdata, link_node);
+		saw_child = true;
+		ret = dcc_dt_parse(drvdata, link_node, true, &configured);
 		if (ret) {
 			dev_err(drvdata->dev,
 				"DCC link list config failed err:%d\n", ret);
-			break;
+			of_node_put(link_node);
+			return ret;
 		}
+		if (configured)
+			any_configured = true;
 	}
 
-	if (ret == -1)
-		ret = dcc_dt_parse(drvdata, np);
+	if (!saw_child) {
+		ret = dcc_dt_parse(drvdata, np, false, &configured);
+		if (ret)
+			return ret;
+		if (configured)
+			any_configured = true;
+	}
 
-	if (!ret)
-		dcc_enable(drvdata);
+	if (any_configured)
+		ret = dcc_enable(drvdata);
+
+	return ret;
 }
 
 static int dcc_probe(struct platform_device *pdev)
@@ -2007,7 +2176,7 @@ static int dcc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct dcc_drvdata *drvdata;
 	struct resource *res;
-	struct md_region md_entry;
+	struct md_region md_entry = { };
 
 	drvdata = devm_kzalloc(dev, sizeof(*drvdata), GFP_KERNEL);
 	if (!drvdata)
@@ -2050,6 +2219,9 @@ static int dcc_probe(struct platform_device *pdev)
 					&drvdata->per_ll_reg_cnt);
 		if (ret)
 			return -EINVAL;
+		if (!drvdata->per_ll_reg_cnt ||
+		    drvdata->ll_state_cnt % drvdata->per_ll_reg_cnt)
+			return -EINVAL;
 	}
 
 	ret = of_property_read_u32(pdev->dev.of_node, "dcc-mem-map-ver",
@@ -2066,10 +2238,14 @@ static int dcc_probe(struct platform_device *pdev)
 	if (drvdata->mem_map_ver < DCC_MEM_MAP_VER1
 			|| drvdata->mem_map_ver > DCC_MEM_MAP_VER3)
 		return  -EINVAL;
+	if (drvdata->ram_size < sizeof(u32) ||
+	    drvdata->ram_size > U32_MAX - drvdata->ram_offset)
+		return -EINVAL;
 
 	if (drvdata->mem_map_ver) {
 		drvdata->nr_link_list = dcc_readl(drvdata, DCC_LL_NUM_INFO);
-		if (drvdata->nr_link_list == 0)
+		if (!drvdata->nr_link_list ||
+		    drvdata->nr_link_list > DCC_MAX_LINK_LIST)
 			return  -EINVAL;
 	} else {
 		drvdata->nr_link_list = DCC_MAX_LINK_LIST;
@@ -2127,13 +2303,15 @@ static int dcc_probe(struct platform_device *pdev)
 		drvdata->nr_config[i] = 0;
 		drvdata->hw_trig[i] = true;
 		drvdata->sw_trig[i] = false;
+		drvdata->func_type[i] = DCC_FUNC_TYPE_CAPTURE;
+		drvdata->data_sink[i] = DCC_DATA_SINK_SRAM;
 	}
 
 	memset_io(drvdata->ram_base, 0, drvdata->ram_size);
 
 	drvdata->curr_list = DCC_INVALID_LINK_LIST;
 
-	ret = dcc_sram_dev_init(drvdata);
+	ret = dcc_configure_list(drvdata, pdev->dev.of_node);
 	if (ret)
 		goto err;
 
@@ -2141,18 +2319,33 @@ static int dcc_probe(struct platform_device *pdev)
 	if (ret)
 		goto err;
 
-	dcc_configure_list(drvdata, pdev->dev.of_node);
-
 	/* Add dcc info to minidump table */
 	strscpy(md_entry.name, "KDCCDATA", sizeof(md_entry.name));
 	md_entry.virt_addr = (uintptr_t)drvdata->ram_base;
 	md_entry.phys_addr = res->start;
 	md_entry.size = drvdata->ram_size;
-	if (msm_minidump_add_region(&md_entry) < 0)
+	ret = msm_minidump_add_region(&md_entry);
+	if (ret < 0) {
 		dev_err(drvdata->dev, "Failed to add DCC data in Minidump\n");
+	} else {
+		drvdata->minidump_region = md_entry;
+		drvdata->minidump_region_registered = true;
+	}
+
+	ret = dcc_sram_dev_init(drvdata);
+	if (ret)
+		goto err;
 
 	return 0;
 err:
+	dcc_disable(drvdata);
+	dcc_remove_files(dev, dcc_attrs);
+	dcc_sram_dev_deregister(drvdata);
+	if (drvdata->minidump_region_registered) {
+		msm_minidump_remove_region(&drvdata->minidump_region);
+		drvdata->minidump_region_registered = false;
+	}
+	dcc_config_reset(drvdata);
 	return ret;
 }
 
@@ -2160,13 +2353,22 @@ static void dcc_remove(struct platform_device *pdev)
 {
 	struct dcc_drvdata *drvdata = platform_get_drvdata(pdev);
 
+	dcc_remove_files(&pdev->dev, dcc_attrs);
 	dcc_sram_dev_exit(drvdata);
 
+	dcc_disable(drvdata);
 	dcc_config_reset(drvdata);
-
+	if (drvdata->minidump_region_registered) {
+		msm_minidump_remove_region(&drvdata->minidump_region);
+		drvdata->minidump_region_registered = false;
+	}
+	kfree(drvdata->sram_state);
+	drvdata->sram_state = NULL;
+	kfree(drvdata->ll_state);
+	drvdata->ll_state = NULL;
 }
 
-#if defined(CONFIG_DEEPSLEEP) || defined(CONFIG_HIBERNATION)
+#if defined(CONFIG_SUSPEND) || defined(CONFIG_HIBERNATION)
 static int dcc_state_store(struct device *dev)
 {
 	int ret = 0, n, i;
@@ -2310,7 +2512,7 @@ out:
 }
 #endif
 
-#ifdef CONFIG_DEEPSLEEP
+#ifdef CONFIG_SUSPEND
 static int dcc_v2_suspend(struct device *dev)
 {
 	if (pm_suspend_via_firmware())
@@ -2343,7 +2545,7 @@ static int dcc_v2_thaw(struct device *dev)
 {
 	struct dcc_drvdata *drvdata = dev_get_drvdata(dev);
 
-	if (!drvdata || !drvdata->ll_state || !drvdata->sram_state) {
+	if (!drvdata) {
 		dev_err(dev, "Err: %s Invalid argument\n", __func__);
 		return -EINVAL;
 	}
@@ -2358,7 +2560,7 @@ static int dcc_v2_thaw(struct device *dev)
 #endif
 
 static const struct dev_pm_ops dcc_v2_pm_ops = {
-#ifdef CONFIG_DEEPSLEEP
+#ifdef CONFIG_SUSPEND
 	.suspend         = dcc_v2_suspend,
 	.resume          = dcc_v2_resume,
 #endif
@@ -2381,6 +2583,7 @@ static struct platform_driver dcc_driver = {
 		.name   = "msm-dcc",
 		.of_match_table	= msm_dcc_match,
 		.pm     = &dcc_v2_pm_ops,
+		.suppress_bind_attrs = true,
 	},
 };
 
