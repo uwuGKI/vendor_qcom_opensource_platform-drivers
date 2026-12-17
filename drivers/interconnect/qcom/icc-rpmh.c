@@ -493,9 +493,8 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	if (IS_ERR(qp->regmap))
 		return PTR_ERR(qp->regmap);
 
-	ret = icc_provider_add(provider);
-	if (ret)
-		return ret;
+	icc_provider_init(provider);
+	data->num_nodes = num_nodes;
 
 	qp->num_clks = devm_clk_bulk_get_all(qp->dev, &qp->clks);
 	if (qp->num_clks < 0)
@@ -527,8 +526,6 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 		data->nodes[i] = node;
 	}
 
-	data->num_nodes = num_nodes;
-
 	if (!qp->skip_qos) {
 		ret = qcom_icc_rpmh_configure_qos(qp);
 		if (ret)
@@ -546,6 +543,10 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 #ifdef CONFIG_INTERCONNECT_QCOM_DEBUG
 	qcom_icc_debug_register(provider);
 #endif
+	ret = icc_provider_register(provider);
+	if (ret)
+		goto err;
+
 
 	mutex_lock(&probe_list_lock);
 	list_add_tail(&qp->probe_list, &qnoc_probe_list);
@@ -553,24 +554,20 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 
 	return 0;
 err:
-	clk_bulk_put_all(qp->num_clks, qp->clks);
 	icc_nodes_remove(provider);
-	icc_provider_del(provider);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_icc_rpmh_probe);
 
-int qcom_icc_rpmh_remove(struct platform_device *pdev)
+void qcom_icc_rpmh_remove(struct platform_device *pdev)
 {
 	struct qcom_icc_provider *qp = platform_get_drvdata(pdev);
 
 #ifdef CONFIG_INTERCONNECT_QCOM_DEBUG
 	qcom_icc_debug_unregister(&qp->provider);
 #endif
-	clk_bulk_put_all(qp->num_clks, qp->clks);
-
+	icc_provider_deregister(&qp->provider);
 	icc_nodes_remove(&qp->provider);
-	return icc_provider_del(&qp->provider);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_rpmh_remove);
 
