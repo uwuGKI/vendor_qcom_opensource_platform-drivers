@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0
+KBUILD_EXTRA_SYMBOLS += $(wildcard $(obj)/../../../../../../oplus/kernel/vibrator/*Module.symvers) $(wildcard $(obj)/../../../../../../oplus/kernel/core/*Module.symvers) $(wildcard $(obj)/../../../*Module.symvers)
+PD_ROOT := $(abspath $(src)/../../..)
+OPLUS_VIB_ROOT := $(abspath $(src)/../../../../../../oplus/kernel/vibrator/oplus_vibrator)
+
+LINUXINCLUDE := -I$(PD_ROOT)/include/peripherals_compat \
+                -I$(PD_ROOT)/include/shared_compat/gunyah_override_inc \
+                -I$(PD_ROOT)/include/shared_compat/gunyah_override_inc/uapi \
+                $(LINUXINCLUDE)
+
+ccflags-y += -include $(PD_ROOT)/include/peripherals_compat/peripherals_extra_compat.h \
+             -I$(PD_ROOT)/include/shared_compat/include \
+             -I$(PD_ROOT)/include/shared_compat/include/uapi \
+             -I$(PD_ROOT)/include/shared_compat/arch_arm64_include \
+             -I$(OPLUS_VIB_ROOT) \
+             -DCONFIG_HAPTIC_FEEDBACK_MODULE=1 \
+             -Wframe-larger-than=8192 \
+             -fno-sanitize=array-bounds -fno-sanitize=local-bounds -Wno-array-bounds \
+             -Wno-macro-redefined -Wno-missing-prototypes -Wno-unused-function -Wno-unused-variable \
+             -Wno-unused-but-set-variable -Wno-unused-but-set-parameter -Wno-implicit-fallthrough \
+             -Wno-format -Wno-enum-conversion -Wno-cast-function-type-strict \
+             -Wno-incompatible-pointer-types-discards-qualifiers
+
+obj-m += qcom-hv-haptics.o
