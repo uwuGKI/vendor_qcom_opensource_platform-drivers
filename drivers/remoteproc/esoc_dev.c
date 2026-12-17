@@ -417,7 +417,7 @@ int esoc_dev_init(void)
 {
 	int ret = 0;
 
-	esoc_class = class_create(THIS_MODULE, "esoc-dev");
+	esoc_class = class_create("esoc-dev");
 	if (IS_ERR_OR_NULL(esoc_class)) {
 		pr_err("coudn't create class\n");
 		return PTR_ERR(esoc_class);

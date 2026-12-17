@@ -2308,8 +2308,7 @@ int mhi_uci_init(void)
 	}
 
 	uci_log(UCI_DBG_INFO, "Creating class\n");
-	uci_ctxt.mhi_uci_class = class_create(THIS_MODULE,
-						DEVICE_NAME);
+	uci_ctxt.mhi_uci_class = class_create(DEVICE_NAME);
 	if (IS_ERR(uci_ctxt.mhi_uci_class)) {
 		uci_log(UCI_DBG_ERROR,
 			"Failed to instantiate class, ret 0x%lx\n", r);
