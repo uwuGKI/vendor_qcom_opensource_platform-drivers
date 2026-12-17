@@ -1,456 +1,477 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2026 Aston kernel contributors.
  */
 
+#include <linux/gunyah/gh_mem_notifier.h>
+#include <linux/gunyah/gh_rm_drv.h>
+#include <linux/ioport.h>
+#include <linux/kref.h>
+#include <linux/kthread.h>
+#include <linux/list.h>
 #include <linux/module.h>
-#include <linux/platform_device.h>
-#include <linux/of.h>
+#include <linux/mutex.h>
 #include <linux/of_gpio.h>
-#include <linux/io.h>
-#include <linux/types.h>
-#include "linux/gunyah/gh_mem_notifier.h"
-#include "linux/gunyah/gh_rm_drv.h"
-#include <linux/pinctrl/consumer.h>
+#include <linux/of_platform.h>
 #include <linux/pinctrl/qcom-pinctrl.h>
+#include <linux/platform_device.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/notifier.h>
+#include <linux/wait.h>
 
 #define GH_TLMM_MEM_LABEL 0x8
 
-struct gh_tlmm_mem_info {
-	gh_memparcel_handle_t vm_mem_handle;
-	u32 *iomem_bases;
-	u32 *iomem_sizes;
-	u32 iomem_list_size;
+struct gh_tlmm_parcel {
+	struct gh_sgl_desc *sgl;
+	gh_memparcel_handle_t handle;
+	gh_vmid_t peer;
+	bool reclaim;
 };
 
-struct gh_tlmm_vm_info {
-	struct notifier_block guest_memshare_nb;
-	enum gh_vm_names vmid;
-	struct gh_tlmm_mem_info mem_info;
-	struct gh_tlmm_mem_info lend_mem_info;
-	void *mem_cookie;
+struct gh_tlmm_vm {
+	struct device *dev;
+	struct kref ref;
+	struct list_head entry;
+	struct mutex lock;
+	struct notifier_block notifier;
+	wait_queue_head_t wait;
+	atomic_t wake;
+	struct gh_tlmm_parcel shared;
+	struct gh_tlmm_parcel lent;
+	enum gh_vm_names peer_name;
+	gh_vmid_t primary;
+	bool master;
+	bool provisioned;
+	bool guest_released;
+	bool detached;
+	bool worker_running;
 };
 
-static struct gh_tlmm_vm_info gh_tlmm_vm_info_data;
-static struct device *gh_tlmm_dev;
+/* A detached instance retains its reservation until every parcel is returned. */
+static LIST_HEAD(gh_tlmm_devices);
+static DEFINE_MUTEX(gh_tlmm_devices_lock);
 
-static struct gh_acl_desc *gh_tlmm_alloc_acl(enum gh_vm_names vm_name,
-						bool lend_gpio)
+static void gh_tlmm_free(struct kref *ref)
 {
-	struct gh_acl_desc *acl_desc;
-	gh_vmid_t vmid;
-	gh_vmid_t primary_vmid;
+	struct gh_tlmm_vm *vm = container_of(ref, struct gh_tlmm_vm, ref);
 
-	gh_rm_get_vmid(vm_name, &vmid);
-	gh_rm_get_vmid(GH_PRIMARY_VM, &primary_vmid);
-
-	if (lend_gpio) {
-		acl_desc = kzalloc(struct_size(acl_desc, acl_entries, 1),
-			GFP_KERNEL);
-		if (!acl_desc)
-			return ERR_PTR(-ENOMEM);
-
-		acl_desc->n_acl_entries = 1;
-		acl_desc->acl_entries[0].vmid = vmid;
-		acl_desc->acl_entries[0].perms = GH_RM_ACL_R | GH_RM_ACL_W;
-	} else {
-		acl_desc = kzalloc(struct_size(acl_desc, acl_entries, 2),
-			GFP_KERNEL);
-		if (!acl_desc)
-			return ERR_PTR(-ENOMEM);
-
-		acl_desc->n_acl_entries = 2;
-		acl_desc->acl_entries[0].vmid = vmid;
-		acl_desc->acl_entries[0].perms = GH_RM_ACL_R;
-		acl_desc->acl_entries[1].vmid = primary_vmid;
-		acl_desc->acl_entries[1].perms = GH_RM_ACL_R | GH_RM_ACL_W;
-	}
-
-	return acl_desc;
+	mutex_lock(&gh_tlmm_devices_lock);
+	list_del(&vm->entry);
+	mutex_unlock(&gh_tlmm_devices_lock);
+	kfree(vm->shared.sgl);
+	kfree(vm->lent.sgl);
+	put_device(vm->dev);
+	kfree(vm);
 }
 
-static struct gh_sgl_desc *gh_tlmm_alloc_sgl(struct gh_tlmm_mem_info
-						*shared_mem_info)
+static bool gh_tlmm_has_handles(struct gh_tlmm_vm *vm)
 {
-	struct gh_sgl_desc *sgl_desc;
-	int i;
-
-	sgl_desc = kzalloc(struct_size(sgl_desc, sgl_entries,
-				shared_mem_info->iomem_list_size), GFP_KERNEL);
-	if (!sgl_desc)
-		return ERR_PTR(-ENOMEM);
-
-	sgl_desc->n_sgl_entries = shared_mem_info->iomem_list_size;
-
-	for (i = 0; i < shared_mem_info->iomem_list_size; i++) {
-		sgl_desc->sgl_entries[i].ipa_base = shared_mem_info->iomem_bases[i];
-		sgl_desc->sgl_entries[i].size = shared_mem_info->iomem_sizes[i];
-	}
-
-	return sgl_desc;
+	return vm->shared.handle || vm->lent.handle;
 }
 
-static int gh_tlmm_vm_mem_share(struct gh_tlmm_vm_info *gh_tlmm_vm_info_data,
-			struct gh_tlmm_mem_info *mem_info)
+static void gh_tlmm_wake(struct gh_tlmm_vm *vm)
 {
-	struct gh_acl_desc *acl_desc;
-	struct gh_sgl_desc *sgl_desc;
-	gh_memparcel_handle_t mem_handle;
-	int num_regs = 0;
-	int rc = 0;
-	bool is_lend;
+	atomic_set(&vm->wake, 1);
+	wake_up(&vm->wait);
+}
 
-	if (mem_info == &gh_tlmm_vm_info_data->mem_info)
-		is_lend = false;
+static int gh_tlmm_reclaim(struct gh_tlmm_vm *vm,
+			   struct gh_tlmm_parcel *parcel)
+{
+	int ret;
+
+	if (!parcel->handle || !parcel->reclaim)
+		return 0;
+	ret = gh_rm_mem_reclaim(parcel->handle, 0);
+	if (ret) {
+		dev_err_ratelimited(vm->dev, "reclaim %#x failed: %d\n",
+				    parcel->handle, ret);
+		return ret;
+	}
+	parcel->handle = 0;
+	parcel->reclaim = false;
+	return 0;
+}
+
+static int gh_tlmm_guest_release(struct gh_tlmm_vm *vm)
+{
+	int ret;
+
+	if (!vm->shared.handle)
+		return 0;
+	if (!vm->guest_released) {
+		ret = gh_rm_mem_release(vm->shared.handle, 0);
+		if (ret)
+			return ret;
+		vm->guest_released = true;
+	}
+	ret = gh_rm_mem_notify(vm->shared.handle, GH_RM_MEM_NOTIFY_OWNER_RELEASED,
+			       GH_MEM_NOTIFIER_TAG_TLMM, NULL);
+	if (!ret)
+		vm->shared.handle = 0;
+	return ret;
+}
+
+static int gh_tlmm_recover(void *data)
+{
+	struct gh_tlmm_vm *vm = data;
+	bool detached;
+	int ret;
+
+	for (;;) {
+		mutex_lock(&vm->lock);
+		if (vm->master) {
+			gh_tlmm_reclaim(vm, &vm->shared);
+			gh_tlmm_reclaim(vm, &vm->lent);
+		} else {
+			ret = gh_tlmm_guest_release(vm);
+			if (ret)
+				dev_err_ratelimited(vm->dev, "guest release failed: %d\n", ret);
+		}
+		if (!gh_tlmm_has_handles(vm))
+			break;
+		mutex_unlock(&vm->lock);
+		wait_event_timeout(vm->wait, atomic_xchg(&vm->wake, 0), HZ);
+	}
+	vm->worker_running = false;
+	detached = vm->detached;
+	mutex_unlock(&vm->lock);
+	/* RM uses SRCU. Unregister outside the callback and outside vm->lock. */
+	if (detached && vm->master)
+		gh_rm_unregister_notifier(&vm->notifier);
+	kref_put(&vm->ref, gh_tlmm_free);
+	module_put_and_kthread_exit(0);
+}
+
+/* Called under vm->lock before the first RPC can create a live parcel. */
+static int gh_tlmm_start_worker(struct gh_tlmm_vm *vm)
+{
+	struct task_struct *task;
+
+	if (vm->worker_running)
+		return 0;
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
+	kref_get(&vm->ref);
+	vm->worker_running = true;
+	task = kthread_run(gh_tlmm_recover, vm, "gh_tlmm_recover");
+	if (IS_ERR(task)) {
+		vm->worker_running = false;
+		kref_put(&vm->ref, gh_tlmm_free);
+		module_put(THIS_MODULE);
+		return PTR_ERR(task);
+	}
+	return 0;
+}
+
+static int gh_tlmm_share(struct gh_tlmm_vm *vm,
+			 struct gh_tlmm_parcel *parcel, gh_vmid_t peer, bool lend)
+{
+	struct gh_acl_desc *acl;
+	int ret;
+
+	if (!parcel->sgl)
+		return 0;
+	acl = kzalloc(struct_size(acl, acl_entries, lend ? 1 : 2), GFP_KERNEL);
+	if (!acl)
+		return -ENOMEM;
+	acl->n_acl_entries = lend ? 1 : 2;
+	acl->acl_entries[0].vmid = peer;
+	acl->acl_entries[0].perms = lend ? GH_RM_ACL_R | GH_RM_ACL_W : GH_RM_ACL_R;
+	if (!lend) {
+		acl->acl_entries[1].vmid = vm->primary;
+		acl->acl_entries[1].perms = GH_RM_ACL_R | GH_RM_ACL_W;
+	}
+	if (lend)
+		ret = gh_rm_mem_lend(GH_RM_MEM_TYPE_IO, 0, GH_TLMM_MEM_LABEL,
+				     acl, parcel->sgl, NULL, &parcel->handle);
 	else
-		is_lend = true;
-
-	num_regs = mem_info->iomem_list_size;
-	if (num_regs <= 0)
-		return rc;
-
-	acl_desc = gh_tlmm_alloc_acl(gh_tlmm_vm_info_data->vmid, is_lend);
-
-	if (IS_ERR(acl_desc)) {
-		dev_err(gh_tlmm_dev, "Failed to get acl of IO memories for TLMM\n");
-		return PTR_ERR(acl_desc);
+		ret = gh_rm_mem_share(GH_RM_MEM_TYPE_IO, 0, GH_TLMM_MEM_LABEL,
+				      acl, parcel->sgl, NULL, &parcel->handle);
+	if (!ret) {
+		parcel->peer = peer;
+		parcel->reclaim = false;
 	}
-
-	sgl_desc = gh_tlmm_alloc_sgl(mem_info);
-	if (IS_ERR(sgl_desc)) {
-		dev_err(gh_tlmm_dev, "Failed to get sgl of IO memories for TLMM\n");
-		rc = PTR_ERR(sgl_desc);
-		goto sgl_error;
-	}
-
-	if (!is_lend)
-		rc = gh_rm_mem_share(GH_RM_MEM_TYPE_IO, 0, GH_TLMM_MEM_LABEL,
-				acl_desc, sgl_desc, NULL, &mem_handle);
-	else
-		rc = gh_rm_mem_lend(GH_RM_MEM_TYPE_IO, 0, GH_TLMM_MEM_LABEL,
-				acl_desc, sgl_desc, NULL, &mem_handle);
-	if (rc) {
-		dev_err(gh_tlmm_dev, "Failed to share IO memories for TLMM rc:%d\n", rc);
-		goto error;
-	}
-
-	mem_info->vm_mem_handle = mem_handle;
-
-error:
-	kfree(sgl_desc);
-sgl_error:
-	kfree(acl_desc);
-
-	return rc;
+	kfree(acl);
+	return ret;
 }
 
-static int __maybe_unused gh_guest_memshare_nb_handler(struct notifier_block *this,
-					unsigned long cmd, void *data)
+static int gh_tlmm_ready(struct gh_tlmm_vm *vm, gh_vmid_t peer)
 {
-	struct gh_tlmm_vm_info *vm_info;
-	struct gh_rm_notif_vm_status_payload *vm_status_payload = data;
-	u8 vm_status = vm_status_payload->vm_status;
-	gh_vmid_t peer_vmid;
+	int ret;
 
-	vm_info = container_of(this, struct gh_tlmm_vm_info, guest_memshare_nb);
-
-	if (cmd != GH_RM_NOTIF_VM_STATUS)
-		return NOTIFY_DONE;
-
-	gh_rm_get_vmid(GH_TRUSTED_VM, &peer_vmid);
-
-	if (peer_vmid != vm_status_payload->vmid)
-		return NOTIFY_DONE;
-
-	/*
-	 * Listen to STATUS_READY notification from RM.
-	 * These notifications come from RM after PIL loading the VM images.
-	 */
-	if (vm_status == GH_RM_VM_STATUS_READY) {
-		gh_tlmm_vm_mem_share(&gh_tlmm_vm_info_data, &gh_tlmm_vm_info_data.mem_info);
-		gh_tlmm_vm_mem_share(&gh_tlmm_vm_info_data, &gh_tlmm_vm_info_data.lend_mem_info);
+	if (vm->detached || vm->provisioned || gh_tlmm_has_handles(vm))
+		return 0;
+	if (peer == vm->primary || peer == GH_VMID_INVAL)
+		return -EINVAL;
+	ret = gh_tlmm_start_worker(vm);
+	if (ret)
+		return ret;
+	ret = gh_tlmm_share(vm, &vm->shared, peer, false);
+	if (ret)
+		return ret;
+	ret = gh_tlmm_share(vm, &vm->lent, peer, true);
+	if (ret) {
+		vm->shared.reclaim = true;
+		gh_tlmm_reclaim(vm, &vm->shared);
+		gh_tlmm_wake(vm);
+		return ret;
 	}
+	vm->provisioned = true;
+	return 0;
+}
 
+static int gh_tlmm_notifier(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct gh_tlmm_vm *vm = container_of(nb, struct gh_tlmm_vm, notifier);
+	struct gh_rm_notif_mem_released_payload *released = data;
+	struct gh_rm_notif_vm_status_payload *status = data;
+	struct gh_tlmm_parcel *parcel;
+	gh_vmid_t peer;
+	int ret = 0;
+
+	if (!data || (action != GH_RM_NOTIF_VM_STATUS && action != GH_RM_NOTIF_MEM_RELEASED))
+		return NOTIFY_DONE;
+	mutex_lock(&vm->lock);
+	if (action == GH_RM_NOTIF_MEM_RELEASED) {
+		if (released->mem_info_tag != GH_MEM_NOTIFIER_TAG_TLMM || !released->mem_handle)
+			goto out;
+		if (released->mem_handle == vm->shared.handle)
+			parcel = &vm->shared;
+		else if (released->mem_handle == vm->lent.handle)
+			parcel = &vm->lent;
+		else
+			goto out;
+		if (released->participant_vmid != parcel->peer)
+			goto out;
+		parcel->reclaim = true;
+		gh_tlmm_reclaim(vm, parcel);
+		gh_tlmm_wake(vm);
+	} else if (!vm->detached) {
+		ret = gh_rm_get_vmid(vm->peer_name, &peer);
+		if (ret || peer != status->vmid)
+			goto out;
+		if (status->vm_status == GH_RM_VM_STATUS_READY) {
+			/* This must finish before lower-priority READY consumers start the VM. */
+			ret = gh_tlmm_ready(vm, peer);
+		} else if (status->vm_status == GH_RM_VM_STATUS_RESET) {
+			vm->provisioned = false;
+			vm->shared.reclaim = true;
+			vm->lent.reclaim = true;
+			gh_tlmm_wake(vm);
+		}
+	}
+out:
+	mutex_unlock(&vm->lock);
+	if (ret)
+		dev_err_ratelimited(vm->dev, "VM memory setup failed: %d\n", ret);
 	return NOTIFY_DONE;
 }
 
-static int gh_tlmm_vm_mem_release(struct gh_tlmm_vm_info *gh_tlmm_vm_info_data)
+static bool gh_tlmm_overlap(const struct gh_sgl_entry *a, const struct gh_sgl_entry *b)
 {
-	int rc = 0;
-	gh_memparcel_handle_t vm_mem_handle;
-
-	vm_mem_handle = gh_tlmm_vm_info_data->mem_info.vm_mem_handle;
-	if (!vm_mem_handle) {
-		dev_err(gh_tlmm_dev, "Invalid memory handle\n");
-		return -EINVAL;
-	}
-
-	rc = gh_rm_mem_release(vm_mem_handle, 0);
-	if (rc)
-		dev_err(gh_tlmm_dev, "VM mem release failed rc:%d\n", rc);
-
-	rc = gh_rm_mem_notify(vm_mem_handle,
-		GH_RM_MEM_NOTIFY_OWNER_RELEASED,
-		GH_MEM_NOTIFIER_TAG_TLMM, 0);
-	if (rc)
-		dev_err(gh_tlmm_dev, "Failed to notify mem release to PVM rc:%d\n",
-							rc);
-
-	gh_tlmm_vm_info_data->mem_info.vm_mem_handle = 0;
-	return rc;
+	return a->ipa_base < b->ipa_base + b->size && b->ipa_base < a->ipa_base + a->size;
 }
 
-static int gh_tlmm_vm_mem_reclaim(struct gh_tlmm_vm_info *gh_tlmm_vm_info_data)
+static int gh_tlmm_gpio_resource(struct gh_tlmm_vm *vm, const char *property,
+				 unsigned int index, struct resource *res)
 {
-	int rc = 0;
-	gh_memparcel_handle_t vm_mem_handle;
+	struct of_phandle_args args;
+	struct platform_device *supplier;
+	struct device_link *link;
+	struct resource *region;
+	int gpio, ret, i;
 
-	vm_mem_handle = gh_tlmm_vm_info_data->mem_info.vm_mem_handle;
-	if (!vm_mem_handle) {
-		dev_err(gh_tlmm_dev, "Invalid memory handle\n");
-		return -EINVAL;
+	ret = of_parse_phandle_with_args(vm->dev->of_node, property, "#gpio-cells", index, &args);
+	if (ret)
+		return ret;
+	supplier = of_find_device_by_node(args.np);
+	of_node_put(args.np);
+	if (!supplier)
+		return -EPROBE_DEFER;
+	ret = -EPROBE_DEFER;
+	if (!device_is_bound(&supplier->dev))
+		goto out;
+	link = device_link_add(vm->dev, &supplier->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link) {
+		ret = -EINVAL;
+		goto out;
 	}
-
-	rc = gh_rm_mem_reclaim(vm_mem_handle, 0);
-	if (rc)
-		dev_err(gh_tlmm_dev, "VM mem reclaim failed rc:%d\n", rc);
-
-	gh_tlmm_vm_info_data->mem_info.vm_mem_handle = 0;
-
-	return rc;
+	gpio = of_get_named_gpio(vm->dev->of_node, property, index);
+	if (gpio < 0) {
+		ret = gpio;
+		goto out;
+	}
+	ret = -EINVAL;
+	if (!msm_gpio_get_pin_address(gpio, res) || res->end < res->start ||
+	    !resource_size(res) || !IS_ALIGNED(res->start, SZ_4K) ||
+	    !IS_ALIGNED(resource_size(res), SZ_4K) || res->end == (resource_size_t)-1)
+		goto out;
+	for (i = 0; (region = platform_get_resource(supplier, IORESOURCE_MEM, i)); i++) {
+		if (res->start >= region->start && res->end <= region->end) {
+			ret = 0;
+			break;
+		}
+	}
+out:
+	put_device(&supplier->dev);
+	return ret;
 }
 
-static int gh_tlmm_prepare_iomem(struct platform_device *dev, struct gh_tlmm_mem_info
-					*mem_info, char *list_name)
+static int gh_tlmm_prepare(struct gh_tlmm_vm *vm, struct gh_tlmm_parcel *parcel,
+			   const char *property)
 {
-	int i, gpio, ret, num_regs = 0;
+	struct gh_sgl_desc *sgl;
 	struct resource res;
-	struct device_node *np = dev->dev.of_node;
+	int count, i, j, ret;
 
-	mem_info->iomem_list_size = 0;
-
-	num_regs = of_gpio_named_count(np, list_name);
-	if (num_regs < 0)
+	if (!of_find_property(vm->dev->of_node, property, NULL))
 		return 0;
-
-	mem_info->iomem_list_size = num_regs;
-
-	mem_info->iomem_bases = devm_kcalloc(&dev->dev, num_regs, sizeof(*mem_info->iomem_bases),
-							GFP_KERNEL);
-	if (!mem_info->iomem_bases)
+	count = of_count_phandle_with_args(vm->dev->of_node, property, "#gpio-cells");
+	if (count <= 0 || count > U16_MAX)
+		return count < 0 ? count : -EINVAL;
+	sgl = kzalloc(struct_size(sgl, sgl_entries, count), GFP_KERNEL);
+	if (!sgl)
 		return -ENOMEM;
-
-	mem_info->iomem_sizes = devm_kcalloc(&dev->dev, num_regs, sizeof(*mem_info->iomem_sizes),
-					GFP_KERNEL);
-	if (!mem_info->iomem_sizes)
-		return -ENOMEM;
-
-	for (i = 0; i < num_regs; i++)  {
-		gpio = of_get_named_gpio(np, list_name, i);
-
-		if (gpio < 0) {
-			dev_err(gh_tlmm_dev, "Failed to read gpio list %d\n", gpio);
-			return gpio;
-		}
-
-		ret = msm_gpio_get_pin_address(gpio, &res);
-		if (!ret) {
-			dev_err(gh_tlmm_dev, "Invalid gpio = %d\n", gpio);
-			return -EINVAL;
-		}
-
-		mem_info->iomem_bases[i] = res.start;
-		mem_info->iomem_sizes[i] = resource_size(&res);
+	parcel->sgl = sgl;
+	sgl->n_sgl_entries = count;
+	for (i = 0; i < count; i++) {
+		ret = gh_tlmm_gpio_resource(vm, property, i, &res);
+		if (ret)
+			return ret;
+		sgl->sgl_entries[i].ipa_base = res.start;
+		sgl->sgl_entries[i].size = resource_size(&res);
+		for (j = 0; j < i; j++)
+			if (gh_tlmm_overlap(&sgl->sgl_entries[i], &sgl->sgl_entries[j]))
+				return -EINVAL;
 	}
-
 	return 0;
 }
 
-static int gh_tlmm_vm_populate_vm_info(struct platform_device *dev, struct gh_tlmm_vm_info *vm_info)
+static int gh_tlmm_parse(struct gh_tlmm_vm *vm)
 {
-	int rc = 0;
-	struct device_node *np = dev->dev.of_node;
-	gh_memparcel_handle_t __maybe_unused vm_mem_handle;
-	bool master;
-	u32 peer_vmid;
+	struct device_node *np = vm->dev->of_node;
+	struct gh_sgl_desc *shared, *lent;
+	u32 name = GH_TRUSTED_VM;
+	int ret, i, j;
 
-	master = of_property_read_bool(np, "qcom,master");
-	if (!master) {
-		rc = of_property_read_u32_index(np, "qcom,rm-mem-handle",
-				1, &vm_mem_handle);
-		if (rc) {
-			dev_err(gh_tlmm_dev, "Failed to receive mem handle rc:%d\n", rc);
-			goto vm_error;
-		}
-
-		vm_info->mem_info.vm_mem_handle = vm_mem_handle;
+	vm->master = of_property_read_bool(np, "qcom,master");
+	if (!vm->master) {
+		ret = of_property_read_u32_index(np, "qcom,rm-mem-handle", 1, &vm->shared.handle);
+		if (ret)
+			return ret;
+		return vm->shared.handle ? 0 : -EINVAL;
 	}
-
-	rc = of_property_read_u32(np, "peer-name", &peer_vmid);
-	if (rc) {
-		dev_dbg(gh_tlmm_dev, "peer-name not found rc=%x using default\n", rc);
-		peer_vmid = GH_TRUSTED_VM;
+	if (of_find_property(np, "peer-name", NULL)) {
+		ret = of_property_read_u32(np, "peer-name", &name);
+		if (ret)
+			return ret;
 	}
-
-	vm_info->vmid = peer_vmid;
-
-	rc = gh_tlmm_prepare_iomem(dev, &vm_info->mem_info, "tlmm-vm-gpio-list");
-	if (rc < 0) {
-		dev_err(gh_tlmm_dev, "Failed to prepare iomem for gpio list %d\n", rc);
-		return rc;
-	}
-
-	rc = gh_tlmm_prepare_iomem(dev, &vm_info->lend_mem_info, "tlmm-vm-gpio-lend-list");
-	if (rc < 0) {
-		dev_err(gh_tlmm_dev, "Failed to prepare iomem for gpio lend list%d\n", rc);
-		return rc;
-	}
-
-	if (vm_info->mem_info.iomem_list_size == 0 &&
-		vm_info->lend_mem_info.iomem_list_size == 0) {
-		dev_err(gh_tlmm_dev, "Invalid number of gpios specified\n");
-		rc = -EINVAL;
-		goto vm_error;
-	}
-
-	return rc;
-
-vm_error:
-	return rc;
-}
-
-static void __maybe_unused gh_tlmm_vm_mem_on_release_handler(enum gh_mem_notifier_tag tag,
-		unsigned long notif_type, void *entry_data, void *notif_msg)
-{
-	struct gh_rm_notif_mem_released_payload *release_payload;
-	struct gh_tlmm_vm_info *vm_info;
-
-	if (notif_type != GH_RM_NOTIF_MEM_RELEASED) {
-		dev_err(gh_tlmm_dev, "Invalid notification type\n");
-		return;
-	}
-
-	if (tag != GH_MEM_NOTIFIER_TAG_TLMM) {
-		dev_err(gh_tlmm_dev, "Invalid tag\n");
-		return;
-	}
-
-	if (!entry_data || !notif_msg) {
-		dev_err(gh_tlmm_dev, "Invalid data or notification message\n");
-		return;
-	}
-
-	vm_info = (struct gh_tlmm_vm_info *)entry_data;
-	if (!vm_info) {
-		dev_err(gh_tlmm_dev, "Invalid vm_info\n");
-		return;
-	}
-
-	release_payload = (struct gh_rm_notif_mem_released_payload  *)notif_msg;
-	if (release_payload->mem_handle != vm_info->mem_info.vm_mem_handle &&
-	    release_payload->mem_handle != vm_info->lend_mem_info.vm_mem_handle) {
-		dev_err(gh_tlmm_dev, "Invalid mem handle detected\n");
-		return;
-	}
-
-	gh_tlmm_vm_mem_reclaim(vm_info);
-}
-
-static int gh_tlmm_vm_mem_access_probe(struct platform_device *pdev)
-{
-	void __maybe_unused *mem_cookie;
-	int owner_vmid, ret;
-	struct device_node *node;
-	gh_vmid_t vmid;
-
-	gh_tlmm_dev = &pdev->dev;
-
-	if (gh_tlmm_vm_populate_vm_info(pdev, &gh_tlmm_vm_info_data)) {
-		dev_err(gh_tlmm_dev, "Failed to populate TLMM VM info\n");
+	if (name <= GH_PRIMARY_VM || name >= GH_VM_MAX)
 		return -EINVAL;
-	}
-
-	node = of_find_compatible_node(NULL, NULL, "qcom,gunyah-vm-id-1.0");
-	if (IS_ERR_OR_NULL(node)) {
-		node = of_find_compatible_node(NULL, NULL, "qcom,haven-vm-id-1.0");
-		if (IS_ERR_OR_NULL(node)) {
-			dev_err(gh_tlmm_dev, "Could not find vm-id node\n");
-			return -ENODEV;
-		}
-	}
-
-	ret = of_property_read_u32(node, "qcom,owner-vmid", &owner_vmid);
-	if (ret) {
-		/* GH_PRIMARY_VM */
-		mem_cookie = gh_mem_notifier_register(GH_MEM_NOTIFIER_TAG_TLMM,
-					gh_tlmm_vm_mem_on_release_handler, &gh_tlmm_vm_info_data);
-		if (IS_ERR(mem_cookie)) {
-			dev_err(gh_tlmm_dev, "Failed to register on release notifier%d\n",
-						PTR_ERR(mem_cookie));
-			return -EINVAL;
-		}
-
-		gh_tlmm_vm_info_data.mem_cookie = mem_cookie;
-		gh_tlmm_vm_info_data.guest_memshare_nb.notifier_call = gh_guest_memshare_nb_handler;
-
-		gh_tlmm_vm_info_data.guest_memshare_nb.priority = INT_MAX;
-		ret = gh_rm_register_notifier(&gh_tlmm_vm_info_data.guest_memshare_nb);
-		if (ret)
-			return ret;
-	} else {
-		ret = gh_rm_get_vmid(GH_TRUSTED_VM, &vmid);
-		if (ret)
-			return ret;
-
-		if (gh_tlmm_vm_info_data.mem_info.iomem_list_size > 0)
-			gh_tlmm_vm_mem_release(&gh_tlmm_vm_info_data);
-	}
-
+	vm->peer_name = name;
+	ret = gh_tlmm_prepare(vm, &vm->shared, "tlmm-vm-gpio-list");
+	if (ret)
+		return ret;
+	ret = gh_tlmm_prepare(vm, &vm->lent, "tlmm-vm-gpio-lend-list");
+	if (ret)
+		return ret;
+	shared = vm->shared.sgl;
+	lent = vm->lent.sgl;
+	if (!shared && !lent)
+		return -EINVAL;
+	if (shared && lent)
+		for (i = 0; i < shared->n_sgl_entries; i++)
+			for (j = 0; j < lent->n_sgl_entries; j++)
+				if (gh_tlmm_overlap(&shared->sgl_entries[i], &lent->sgl_entries[j]))
+					return -EINVAL;
 	return 0;
-
 }
 
-static int gh_tlmm_vm_mem_access_remove(struct platform_device *pdev)
+static int gh_tlmm_probe(struct platform_device *pdev)
 {
-	struct device_node *np = pdev->dev.of_node;
-	bool master;
+	struct gh_tlmm_vm *vm;
+	int ret;
 
-	master = of_property_read_bool(np, "qcom,master");
-	if (master)
-		gh_mem_notifier_unregister(gh_tlmm_vm_info_data.mem_cookie);
-	gh_rm_unregister_notifier(&gh_tlmm_vm_info_data.guest_memshare_nb);
-
+	vm = kzalloc(sizeof(*vm), GFP_KERNEL);
+	if (!vm)
+		return -ENOMEM;
+	vm->dev = get_device(&pdev->dev);
+	kref_init(&vm->ref);
+	mutex_init(&vm->lock);
+	init_waitqueue_head(&vm->wait);
+	atomic_set(&vm->wake, 0);
+	INIT_LIST_HEAD(&vm->entry);
+	mutex_lock(&gh_tlmm_devices_lock);
+	if (!list_empty(&gh_tlmm_devices)) {
+		mutex_unlock(&gh_tlmm_devices_lock);
+		ret = -EBUSY;
+		goto fail;
+	}
+	list_add_tail(&vm->entry, &gh_tlmm_devices);
+	mutex_unlock(&gh_tlmm_devices_lock);
+	ret = gh_rm_get_vmid(GH_PRIMARY_VM, &vm->primary);
+	if (ret)
+		goto fail;
+	if (!vm->primary || vm->primary == GH_VMID_INVAL) {
+		ret = -EINVAL;
+		goto fail;
+	}
+	ret = gh_tlmm_parse(vm);
+	if (ret)
+		goto fail;
+	if (vm->master) {
+		vm->notifier.notifier_call = gh_tlmm_notifier;
+		vm->notifier.priority = INT_MAX;
+		ret = gh_rm_register_notifier(&vm->notifier);
+	} else {
+		mutex_lock(&vm->lock);
+		ret = gh_tlmm_start_worker(vm);
+		mutex_unlock(&vm->lock);
+	}
+	if (ret)
+		goto fail;
+	platform_set_drvdata(pdev, vm);
 	return 0;
+fail:
+	kref_put(&vm->ref, gh_tlmm_free);
+	return dev_err_probe(&pdev->dev, ret, "cannot initialize TLMM VM memory\n");
 }
 
-static const struct of_device_id gh_tlmm_vm_mem_access_of_match[] = {
-	{ .compatible = "qcom,tlmm-vm-mem-access"},
-	{}
-};
-MODULE_DEVICE_TABLE(of, gh_tlmm_vm_mem_access_of_match);
+static void gh_tlmm_remove(struct platform_device *pdev)
+{
+	struct gh_tlmm_vm *vm = platform_get_drvdata(pdev);
+	bool worker;
 
-static struct platform_driver gh_tlmm_vm_mem_access_driver = {
-	.probe = gh_tlmm_vm_mem_access_probe,
-	.remove = gh_tlmm_vm_mem_access_remove,
+	mutex_lock(&vm->lock);
+	vm->detached = true;
+	vm->shared.reclaim = true;
+	vm->lent.reclaim = true;
+	worker = vm->worker_running;
+	gh_tlmm_wake(vm);
+	mutex_unlock(&vm->lock);
+	if (!worker && vm->master)
+		gh_rm_unregister_notifier(&vm->notifier);
+	/* An active worker keeps the notifier, device, parcels and module alive. */
+	kref_put(&vm->ref, gh_tlmm_free);
+}
+
+static const struct of_device_id gh_tlmm_match[] = {
+	{ .compatible = "qcom,tlmm-vm-mem-access" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, gh_tlmm_match);
+
+static struct platform_driver gh_tlmm_driver = {
+	.probe = gh_tlmm_probe,
+	.remove = gh_tlmm_remove,
 	.driver = {
 		.name = "gh_tlmm_vm_mem_access",
-		.of_match_table = gh_tlmm_vm_mem_access_of_match,
+		.of_match_table = gh_tlmm_match,
 	},
 };
+module_platform_driver(gh_tlmm_driver);
 
-static int __init gh_tlmm_vm_mem_access_init(void)
-{
-	return platform_driver_register(&gh_tlmm_vm_mem_access_driver);
-}
-module_init(gh_tlmm_vm_mem_access_init);
-
-static __exit void gh_tlmm_vm_mem_access_exit(void)
-{
-	platform_driver_unregister(&gh_tlmm_vm_mem_access_driver);
-}
-module_exit(gh_tlmm_vm_mem_access_exit);
-
-MODULE_DESCRIPTION("Qualcomm Technologies, Inc. TLMM VM Memory Access Driver");
+MODULE_DESCRIPTION("Qualcomm TLMM Gunyah memory sharing and lending");
 MODULE_LICENSE("GPL v2");
