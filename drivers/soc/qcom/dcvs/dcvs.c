@@ -1,3 +1,11 @@
+#include <linux/of_platform.h>
+#include <linux/cpu.h>
+static inline struct kobject *__k618_cpu_subsys_kobj(void)
+{
+	struct device *d = bus_get_dev_root(&cpu_subsys);
+	if (d) { put_device(d); return &d->kobj; }
+	return kernel_kobj;
+}
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
@@ -246,9 +254,11 @@ static struct kobj_type qcom_dcvs_ktype = {
 	.sysfs_ops	= &qcom_dcvs_sysfs_ops,
 };
 
+static const struct attribute_group __k618_dcvs_hw_attr_grp = { .attrs = dcvs_hw_attr };
+static const struct attribute_group *__k618_dcvs_hw_attr_grps[] = { &__k618_dcvs_hw_attr_grp, NULL };
 static struct kobj_type dcvs_hw_ktype = {
 	.sysfs_ops	= &qcom_dcvs_sysfs_ops,
-	.default_attrs	= dcvs_hw_attr,
+	.default_groups = __k618_dcvs_hw_attr_grps,
 };
 
 static inline struct dcvs_path *get_dcvs_path(enum dcvs_hw_type hw,
@@ -659,7 +669,7 @@ static int qcom_dcvs_dev_probe(struct platform_device *pdev)
 	}
 
 	ret = kobject_init_and_add(&dcvs_data->kobj, &qcom_dcvs_ktype,
-			&cpu_subsys.dev_root->kobj, "bus_dcvs");
+			__k618_cpu_subsys_kobj(), "bus_dcvs");
 	if (ret < 0) {
 		dev_err(dev, "failed to init qcom-dcvs kobj: %d\n", ret);
 		kobject_put(&dcvs_data->kobj);
