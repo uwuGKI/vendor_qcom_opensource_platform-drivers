@@ -298,9 +298,16 @@ static void msm_msi_domain_finish(msi_alloc_info_t *arg, int retval)
 	}
 }
 
+static void msm_msi_domain_teardown(struct irq_domain *domain, msi_alloc_info_t *arg)
+{
+	(void)domain;
+	if (arg && arg->desc)
+		msm_msi_domain_finish(arg, -1);
+}
+
 static struct msi_domain_ops msm_msi_domain_ops = {
 	.msi_prepare = msm_msi_domain_prepare,
-	.msi_finish = msm_msi_domain_finish,
+	.msi_teardown = msm_msi_domain_teardown,
 };
 
 static struct msi_domain_info msm_msi_domain_info = {
