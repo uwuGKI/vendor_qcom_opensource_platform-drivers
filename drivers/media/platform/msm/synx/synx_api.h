@@ -10,6 +10,9 @@
 #include <linux/list.h>
 #include <uapi/media/synx.h>
 
+struct dma_fence;
+void synx_fence_release(struct dma_fence *fence);
+
 /**
  * SYNX_FLAG_GLOBAL_FENCE   : Creates a global synx object
  *                            If flag not set, creates local synx object

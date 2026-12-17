@@ -5,6 +5,7 @@
  */
 #define pr_fmt(fmt) "synx: " fmt
 
+#include <linux/compat.h>
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/poll.h>
@@ -12,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include <dt-bindings/mailbox/qcom-ipcc.h>
 
 #include "synx_api.h"
 #include "synx_util.h"
@@ -89,12 +91,12 @@ free:
 }
 EXPORT_SYMBOL(synx_external_callback);
 
-bool synx_fence_enable_signaling(struct dma_fence *fence)
+static bool synx_fence_enable_signaling(struct dma_fence *fence)
 {
 	return true;
 }
 
-const char *synx_fence_driver_name(struct dma_fence *fence)
+static const char *synx_fence_driver_name(struct dma_fence *fence)
 {
 	return "Global Synx driver";
 }
@@ -1407,7 +1409,7 @@ static int synx_handle_register_user_payload(
 		k_ioctl->size))
 		return -EFAULT;
 
-	pr_debug("user cb registration with payload %x\n",
+	pr_debug("user cb registration with payload %llx\n",
 		user_data.payload[0]);
 	rc = synx_register_callback(session_id, user_data.synx_obj,
 		synx_util_default_user_callback, (void *)user_data.payload[0]);
@@ -1636,7 +1638,7 @@ static ssize_t synx_read(struct file *filep,
 			__func__, client->id, data.synx_obj);
 fail:
 	synx_put_client(client);
-	pr_debug("[sess: %u] exit with status %d\n",
+	pr_debug("[sess: %u] exit with status %zd\n",
 		session->client_id, rc);
 
 	return rc;
@@ -1799,7 +1801,7 @@ static const struct file_operations synx_fops = {
 	.poll  = synx_poll,
 	.unlocked_ioctl = synx_ioctl,
 #ifdef CONFIG_COMPAT
-	.compat_ioctl = synx_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 #endif
 };
 
@@ -1910,6 +1912,7 @@ EXPORT_SYMBOL(synx_ipc_callback);
 
 static int __init synx_init(void)
 {
+	struct device *dev;
 	int rc;
 
 	pr_info("synx device initialization start\n");
@@ -1924,41 +1927,61 @@ static int __init synx_init(void)
 		goto alloc_fail;
 	}
 
-	cdev_init(&synx_dev->cdev, &synx_fops);
-	synx_dev->cdev.owner = THIS_MODULE;
-	rc = cdev_add(&synx_dev->cdev, synx_dev->dev, 1);
-	if (rc < 0) {
-		pr_err("device registation failed\n");
+	synx_dev->class = class_create(SYNX_DEVICE_NAME);
+	if (IS_ERR(synx_dev->class)) {
+		rc = PTR_ERR(synx_dev->class);
 		goto reg_fail;
 	}
-
-	synx_dev->class = class_create(SYNX_DEVICE_NAME);
-	device_create(synx_dev->class, NULL, synx_dev->dev,
-		NULL, SYNX_DEVICE_NAME);
 
 	synx_dev->work_queue = alloc_workqueue(SYNX_WORKQUEUE_NAME,
 		WQ_HIGHPRI | WQ_UNBOUND, SYNX_WORKQUEUE_THREADS);
 	if (!synx_dev->work_queue) {
 		pr_err("high priority work queue creation failed\n");
-		rc = -EINVAL;
-		goto fail;
+		rc = -ENOMEM;
+		goto class_fail;
 	}
 
 	mutex_init(&synx_dev->dev_table_lock);
 	mutex_init(&synx_dev->vtbl_lock);
+	mutex_init(&synx_dev->error_lock);
+	INIT_LIST_HEAD(&synx_dev->error_list);
 	synx_dev->dma_context = dma_fence_context_alloc(1);
 	/* zero session id not allowed */
 	set_bit(0, synx_dev->bitmap);
-	synx_dev->debugfs_root = synx_init_debugfs_dir(synx_dev);
-
-	ipc_lite_register_client(synx_ipc_callback, NULL);
 	synx_util_init_table();
+
+	rc = ipc_lite_register_client(synx_ipc_callback, NULL);
+	if (rc)
+		goto ipc_fail;
+
+	dev = device_create(synx_dev->class, NULL, synx_dev->dev,
+			    NULL, SYNX_DEVICE_NAME);
+	if (IS_ERR(dev)) {
+		rc = PTR_ERR(dev);
+		goto device_fail;
+	}
+
+	cdev_init(&synx_dev->cdev, &synx_fops);
+	synx_dev->cdev.owner = THIS_MODULE;
+	rc = cdev_add(&synx_dev->cdev, synx_dev->dev, 1);
+	if (rc)
+		goto cdev_fail;
+
+	synx_dev->debugfs_root = synx_init_debugfs_dir(synx_dev);
 	pr_info("synx device initialization success\n");
 
 	return 0;
 
-fail:
+cdev_fail:
 	device_destroy(synx_dev->class, synx_dev->dev);
+device_fail:
+	ipc_lite_unregister_client(synx_ipc_callback, NULL);
+ipc_fail:
+	destroy_workqueue(synx_dev->work_queue);
+	mutex_destroy(&synx_dev->error_lock);
+	mutex_destroy(&synx_dev->vtbl_lock);
+	mutex_destroy(&synx_dev->dev_table_lock);
+class_fail:
 	class_destroy(synx_dev->class);
 reg_fail:
 	unregister_chrdev_region(synx_dev->dev, 1);
@@ -1971,11 +1994,13 @@ static void __exit synx_exit(void)
 {
 	struct error_node *err_node, *err_node_tmp;
 
+	cdev_del(&synx_dev->cdev);
 	device_destroy(synx_dev->class, synx_dev->dev);
 	class_destroy(synx_dev->class);
-	cdev_del(&synx_dev->cdev);
 	unregister_chrdev_region(synx_dev->dev, 1);
 	synx_remove_debugfs_dir(synx_dev);
+	ipc_lite_unregister_client(synx_ipc_callback, NULL);
+	destroy_workqueue(synx_dev->work_queue);
 	/* release uncleared error nodes */
 	list_for_each_entry_safe(
 		err_node, err_node_tmp,
@@ -1985,6 +2010,7 @@ static void __exit synx_exit(void)
 		kfree(err_node);
 	}
 	mutex_destroy(&synx_dev->dev_table_lock);
+	mutex_destroy(&synx_dev->vtbl_lock);
 	mutex_destroy(&synx_dev->error_lock);
 	kfree(synx_dev);
 }
