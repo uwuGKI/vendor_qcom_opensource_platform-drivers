@@ -3,7 +3,7 @@
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
  */
 
-#include "common.h"
+#include "protocols.h"
 #include <linux/scmi_c1dcvs.h>
 
 #define SCMI_MAX_RX_SIZE	128
@@ -36,6 +36,9 @@ static int scmi_send_tunable_c1dcvs(const struct scmi_protocol_handle *ph,
 	unsigned int *msg;
 	unsigned int *src = buf;
 
+	if (!buf)
+		return -EINVAL;
+
 	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), sizeof(*msg),
 				      &t);
 	if (ret)
@@ -49,19 +52,30 @@ static int scmi_send_tunable_c1dcvs(const struct scmi_protocol_handle *ph,
 }
 
 static int scmi_get_tunable_c1dcvs(const struct scmi_protocol_handle *ph,
-				    void *buf, u32 msg_id)
+				    void *buf, u32 msg_id, size_t size)
 {
 	int ret;
 	struct scmi_xfer *t;
 	struct c1dcvs_thresh *msg;
 
-	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), SCMI_MAX_RX_SIZE,
+	if (!buf || !size)
+		return -EINVAL;
+
+	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), size,
 				      &t);
 	if (ret)
 		return ret;
 
+	memset(t->tx.buf, 0, sizeof(*msg));
 	ret = ph->xops->do_xfer(ph, t);
-	memcpy(buf, t->rx.buf, t->rx.len);
+	if (!ret) {
+		if (!t->rx.len || t->rx.len > size || t->rx.len % sizeof(u32)) {
+			ret = -EMSGSIZE;
+		} else {
+			memset(buf, 0, size);
+			memcpy(buf, t->rx.buf, t->rx.len);
+		}
+	}
 	ph->xops->xfer_put(ph, t);
 	return ret;
 }
@@ -73,6 +87,9 @@ static int scmi_send_thresh_c1dcvs(const struct scmi_protocol_handle *ph,
 	struct scmi_xfer *t;
 	struct c1dcvs_thresh *msg;
 	unsigned int *src = buf;
+
+	if (!buf)
+		return -EINVAL;
 
 	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), sizeof(*msg),
 				      &t);
@@ -93,7 +110,7 @@ static int scmi_set_enable_c1dcvs(const struct scmi_protocol_handle *ph, void *b
 }
 static int scmi_get_enable_c1dcvs(const struct scmi_protocol_handle *ph, void *buf)
 {
-	return scmi_get_tunable_c1dcvs(ph, buf, GET_ENABLE_C1DCVS);
+	return scmi_get_tunable_c1dcvs(ph, buf, GET_ENABLE_C1DCVS, sizeof(u32));
 }
 static int scmi_set_enable_trace(const struct scmi_protocol_handle *ph, void *buf)
 {
@@ -101,7 +118,7 @@ static int scmi_set_enable_trace(const struct scmi_protocol_handle *ph, void *bu
 }
 static int scmi_get_enable_trace(const struct scmi_protocol_handle *ph, void *buf)
 {
-	return scmi_get_tunable_c1dcvs(ph, buf, GET_ENABLE_TRACE);
+	return scmi_get_tunable_c1dcvs(ph, buf, GET_ENABLE_TRACE, sizeof(u32));
 }
 static int scmi_set_ipc_thresh(const struct scmi_protocol_handle *ph, void *buf)
 {
@@ -109,7 +126,8 @@ static int scmi_set_ipc_thresh(const struct scmi_protocol_handle *ph, void *buf)
 }
 static int scmi_get_ipc_thresh(const struct scmi_protocol_handle *ph, void *buf)
 {
-	return scmi_get_tunable_c1dcvs(ph, buf, GET_IPC_THRESH);
+	return scmi_get_tunable_c1dcvs(ph, buf, GET_IPC_THRESH,
+				      num_possible_cpus() * sizeof(u32));
 }
 static int scmi_set_efreq_thresh(const struct scmi_protocol_handle *ph, void *buf)
 {
@@ -117,7 +135,8 @@ static int scmi_set_efreq_thresh(const struct scmi_protocol_handle *ph, void *bu
 }
 static int scmi_get_efreq_thresh(const struct scmi_protocol_handle *ph, void *buf)
 {
-	return scmi_get_tunable_c1dcvs(ph, buf, GET_EFREQ_THRESH);
+	return scmi_get_tunable_c1dcvs(ph, buf, GET_EFREQ_THRESH,
+				      num_possible_cpus() * sizeof(u32));
 }
 static int scmi_set_hysteresis(const struct scmi_protocol_handle *ph, void *buf)
 {
@@ -125,7 +144,7 @@ static int scmi_set_hysteresis(const struct scmi_protocol_handle *ph, void *buf)
 }
 static int scmi_get_hysteresis(const struct scmi_protocol_handle *ph, void *buf)
 {
-	return scmi_get_tunable_c1dcvs(ph, buf, GET_HYSTERESIS);
+	return scmi_get_tunable_c1dcvs(ph, buf, GET_HYSTERESIS, sizeof(u32));
 }
 
 static int scmi_set_c1dcvs_opt_mode(const struct scmi_protocol_handle *ph, void *buf)
@@ -134,7 +153,7 @@ static int scmi_set_c1dcvs_opt_mode(const struct scmi_protocol_handle *ph, void 
 }
 static int scmi_get_c1dcvs_opt_mode(const struct scmi_protocol_handle *ph, void *buf)
 {
-	return scmi_get_tunable_c1dcvs(ph, buf, GET_C1DCVS_OPT_MODE);
+	return scmi_get_tunable_c1dcvs(ph, buf, GET_C1DCVS_OPT_MODE, sizeof(u32));
 }
 
 static struct scmi_c1dcvs_vendor_ops c1dcvs_config_ops = {
@@ -155,22 +174,28 @@ static struct scmi_c1dcvs_vendor_ops c1dcvs_config_ops = {
 static int scmi_c1dcvs_protocol_init(const struct scmi_protocol_handle *ph)
 {
 	u32 version;
+	int ret;
 
-	ph->xops->version_get(ph, &version);
+	ret = ph->xops->version_get(ph, &version);
+	if (ret)
+		return ret;
 
 	dev_err(ph->dev, "version %d.%d\n",
 		PROTOCOL_REV_MAJOR(version), PROTOCOL_REV_MINOR(version));
 
+	/* Legacy message 0x10 is vendor-defined, so version negotiation is unsafe. */
 	return 0;
 }
 
 static const struct scmi_protocol scmi_c1dcvs = {
 	.id = SCMI_C1DCVS_PROTOCOL,
 	.owner = THIS_MODULE,
+	.vendor_id = "Qualcomm",
 	.instance_init = &scmi_c1dcvs_protocol_init,
 	.ops = &c1dcvs_config_ops,
 };
 module_scmi_protocol(scmi_c1dcvs);
 
 MODULE_DESCRIPTION("SCMI C1DCVS vendor Protocol");
+MODULE_ALIAS("scmi-protocol-0x87-Qualcomm");
 MODULE_LICENSE("GPL v2");

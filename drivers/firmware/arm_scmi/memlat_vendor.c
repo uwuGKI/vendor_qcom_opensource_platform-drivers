@@ -3,7 +3,7 @@
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
  */
 
-#include "common.h"
+#include "protocols.h"
 #include <linux/scmi_memlat.h>
 
 #define MAX_MAP_ENTRIES 14
@@ -83,12 +83,16 @@ static int scmi_set_ev_map(const struct scmi_protocol_handle *ph, u32 hw_type,
 	struct ev_map_msg *msg;
 	uint8_t *src = buf;
 
+	if (num_evs > MAX_EV_CNTRS || (num_evs && !buf))
+		return -EINVAL;
+
 	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), sizeof(*msg),
 				      &t);
 	if (ret)
 		return ret;
 
 	msg = t->tx.buf;
+	memset(msg, 0, sizeof(*msg));
 	msg->num_evs = cpu_to_le32(num_evs);
 	msg->hw_type = cpu_to_le32(hw_type);
 
@@ -126,12 +130,13 @@ static int scmi_set_memgrp_mon(const struct scmi_protocol_handle *ph,
 		return ret;
 
 	msg = t->tx.buf;
+	memset(msg, 0, sizeof(*msg));
 	msg->cpumask = cpu_to_le32(cpus_mpidr);
 	msg->hw_type = cpu_to_le32(hw_type);
 	msg->mon_type = cpu_to_le32(mon_type);
 	msg->mon_idx = cpu_to_le32(mon_idx);
 	if (mon_name)
-		snprintf(msg->mon_name, MAX_NAME_LEN, mon_name);
+		strscpy(msg->mon_name, mon_name, sizeof(msg->mon_name));
 	ret = ph->xops->do_xfer(ph, t);
 	ph->xops->xfer_put(ph, t);
 
@@ -160,7 +165,7 @@ static int scmi_freq_map(const struct scmi_protocol_handle *ph, u32 hw_type,
 	struct map_param_msg *msg;
 	struct map_table *tbl, *src = buf;
 
-	if (nr_rows > MAX_MAP_ENTRIES)
+	if (nr_rows > MAX_MAP_ENTRIES || (nr_rows && !buf))
 		return -EINVAL;
 
 	ret = ph->xops->xfer_get_init(ph, MEMLAT_MON_FREQ_MAP, sizeof(*msg),
@@ -169,6 +174,7 @@ static int scmi_freq_map(const struct scmi_protocol_handle *ph, u32 hw_type,
 		return ret;
 
 	msg = t->tx.buf;
+	memset(msg, 0, sizeof(*msg));
 	msg->hw_type = cpu_to_le32(hw_type);
 	msg->mon_idx = cpu_to_le32(mon_idx);
 	msg->nr_rows = cpu_to_le32(nr_rows);
@@ -287,16 +293,22 @@ static int scmi_get_timestamp(const struct scmi_protocol_handle *ph, void *buf)
 	int ret = 0;
 	struct scmi_xfer *t;
 
+	if (!buf)
+		return -EINVAL;
+
 	ret = ph->xops->xfer_get_init(ph, MEMLAT_GET_TIMESTAMP, sizeof(u32),
-				      SCMI_MAX_RX_SIZE, &t);
+				      sizeof(u64), &t);
 	if (ret)
 		return ret;
 
+	memset(t->tx.buf, 0, sizeof(u32));
 	ret = ph->xops->do_xfer(ph, t);
-	if (t->rx.len != sizeof(u64))
-		return -EMSGSIZE;
-
-	memcpy(buf, t->rx.buf, t->rx.len);
+	if (!ret) {
+		if (t->rx.len != sizeof(u64))
+			ret = -EMSGSIZE;
+		else
+			memcpy(buf, t->rx.buf, sizeof(u64));
+	}
 	ph->xops->xfer_put(ph, t);
 	return ret;
 }
@@ -308,19 +320,25 @@ static int scmi_get_freq(const struct scmi_protocol_handle *ph, uint32_t hw_type
 	struct scmi_xfer *t;
 	struct scalar_param_msg *msg;
 
+	if (!buf)
+		return -EINVAL;
+
 	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg),
-				      SCMI_MAX_RX_SIZE, &t);
+				      sizeof(u32), &t);
 	if (ret)
 		return ret;
 
 	msg = t->tx.buf;
+	memset(msg, 0, sizeof(*msg));
 	msg->hw_type = cpu_to_le32(hw_type);
 	msg->mon_idx = cpu_to_le32(mon_idx);
 	ret = ph->xops->do_xfer(ph, t);
-	if (t->rx.len != sizeof(u32))
-		return -EMSGSIZE;
-
-	memcpy(buf, t->rx.buf, t->rx.len);
+	if (!ret) {
+		if (t->rx.len != sizeof(u32))
+			ret = -EMSGSIZE;
+		else
+			memcpy(buf, t->rx.buf, sizeof(u32));
+	}
 	ph->xops->xfer_put(ph, t);
 	return ret;
 }
@@ -368,22 +386,28 @@ static struct scmi_memlat_vendor_ops memlat_proto_ops = {
 static int scmi_memlat_vendor_protocol_init(const struct scmi_protocol_handle *ph)
 {
 	u32 version;
+	int ret;
 
-	ph->xops->version_get(ph, &version);
+	ret = ph->xops->version_get(ph, &version);
+	if (ret)
+		return ret;
 
 	dev_dbg(ph->dev, "memlat version %d.%d\n",
 		PROTOCOL_REV_MAJOR(version), PROTOCOL_REV_MINOR(version));
 
+	/* Legacy message 0x10 is vendor-defined, so version negotiation is unsafe. */
 	return 0;
 }
 
 static const struct scmi_protocol scmi_memlat_vendor = {
 	.id = SCMI_PROTOCOL_MEMLAT,
 	.owner = THIS_MODULE,
+	.vendor_id = "Qualcomm",
 	.instance_init = &scmi_memlat_vendor_protocol_init,
 	.ops = &memlat_proto_ops,
 };
 module_scmi_protocol(scmi_memlat_vendor);
 
 MODULE_DESCRIPTION("SCMI memlat vendor Protocol");
+MODULE_ALIAS("scmi-protocol-0x80-Qualcomm");
 MODULE_LICENSE("GPL v2");
