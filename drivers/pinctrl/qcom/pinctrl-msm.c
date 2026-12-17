@@ -1244,6 +1244,7 @@ static int msm_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 	unsigned long flags;
 	u32 offset = 0;
 	u32 val, oldval;
+	int ret;
 
 	if (msm_gpio_needs_dual_edge_parent_workaround(d, type)) {
 		set_bit(d->hwirq, pctrl->dual_edge_irqs);
@@ -1252,8 +1253,11 @@ static int msm_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 		return 0;
 	}
 
-	if (d->parent_data)
-		irq_chip_set_type_parent(d, type);
+	if (d->parent_data) {
+		ret = irq_chip_set_type_parent(d, type);
+		if (ret)
+			return ret;
+	}
 
 	if (test_bit(d->hwirq, pctrl->skip_wake_irqs)) {
 		clear_bit(d->hwirq, pctrl->dual_edge_irqs);
@@ -1651,6 +1655,8 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 			gpio = pctrl->soc->wakeirq_map[i].gpio;
 			set_bit(gpio, pctrl->skip_wake_irqs);
 		}
+		dev_info(pctrl->dev, "wakeup parent owns GPIO IRQs: %s (%u mapped)\n",
+			 skip ? "PDC" : "TLMM", skip ? i : 0);
 	}
 
 	girq = &chip->irq;
@@ -1811,7 +1817,7 @@ static int msm_pinctrl_hibernation_suspend(void)
     /* Save direction conn registers for hmss */
 	for (i = 0; i < soc->ntiles; i++) {
 		tile_addr = pctrl->regs[i] + soc->dir_conn_addr[i];
-		pr_err("The tile addr generated is 0x%lx\n", (u64)tile_addr);
+		pr_err("The tile addr generated is 0x%llx\n", (u64)tile_addr);
 		for (j = 0; j < 8; j++)
 			pctrl->msm_tile_regs[i].dir_con_regs[j] =
 				readl_relaxed(tile_addr + j*4);
@@ -1860,7 +1866,7 @@ static void msm_pinctrl_hibernation_resume(void)
 
 	for (i = 0; i < soc->ntiles; i++) {
 		tile_addr = pctrl->regs[i] + soc->dir_conn_addr[i];
-		pr_err("The tile addr generated is 0x%lx\n", (u64)tile_addr);
+		pr_err("The tile addr generated is 0x%llx\n", (u64)tile_addr);
 		for (j = 0; j < 8; j++)
 			writel_relaxed(pctrl->msm_tile_regs[i].dir_con_regs[j],
 					tile_addr + j*4);
@@ -2164,15 +2170,13 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 }
 EXPORT_SYMBOL(msm_pinctrl_probe);
 
-int msm_pinctrl_remove(struct platform_device *pdev)
+void msm_pinctrl_remove(struct platform_device *pdev)
 {
 	struct msm_pinctrl *pctrl = platform_get_drvdata(pdev);
 
 	gpiochip_remove(&pctrl->chip);
 
 	unregister_restart_handler(&pctrl->restart_nb);
-
-	return 0;
 }
 EXPORT_SYMBOL(msm_pinctrl_remove);
 
