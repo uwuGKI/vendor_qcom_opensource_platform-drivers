@@ -10,6 +10,7 @@
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
 #include <linux/ktime.h>
+#include <linux/hrtimer.h>
 #include <linux/module.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -51,6 +52,7 @@ bool prediction_disabled;
 bool sleep_disabled = true;
 static bool suspend_in_progress;
 static bool traces_registered;
+static int lpm_cpuhp_state = -1;
 static struct cluster_governor *cluster_gov_ops;
 
 DEFINE_PER_CPU(struct lpm_cpu, lpm_cpu_data);
@@ -110,42 +112,6 @@ static void histtimer_start(uint32_t time_ns)
 	struct hrtimer *cpu_histtimer = &cpu_gov->histtimer;
 
 	hrtimer_start(cpu_histtimer, hist_ktime, HRTIMER_MODE_REL_PINNED);
-}
-
-/**
- * histtimer_cancel()  - Cancel the histtimer after cpu wakes up from lpm
- */
-static void histtimer_cancel(void)
-{
-	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
-	struct hrtimer *cpu_histtimer = &cpu_gov->histtimer;
-	ktime_t time_rem;
-
-	if (!hrtimer_active(cpu_histtimer))
-		return;
-
-	time_rem = hrtimer_get_remaining(cpu_histtimer);
-	if (ktime_to_us(time_rem) <= 0)
-		return;
-
-	hrtimer_try_to_cancel(cpu_histtimer);
-}
-
-static void biastimer_cancel(void)
-{
-	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
-	struct hrtimer *cpu_biastimer = &cpu_gov->biastimer;
-	ktime_t time_rem;
-
-	if (!cpu_gov->bias)
-		return;
-
-	cpu_gov->bias = 0;
-	time_rem = hrtimer_get_remaining(cpu_biastimer);
-	if (ktime_to_us(time_rem) <= 0)
-		return;
-
-	hrtimer_try_to_cancel(cpu_biastimer);
 }
 
 static enum hrtimer_restart biastimer_fn(struct hrtimer *h)
@@ -395,7 +361,7 @@ static void update_cpu_history(struct lpm_cpu *cpu_gov)
 		lpm_history->samples_idx = 0;
 }
 
-void update_ipi_history(int cpu, ktime_t now)
+static void update_ipi_history(int cpu, ktime_t now)
 {
 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
 	struct history_ipi *history = &cpu_gov->ipi_history;
@@ -441,11 +407,12 @@ static int lpm_offline_cpu(unsigned int cpu)
 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
 	struct device *dev = get_cpu_device(cpu);
 
-	if (!dev || !cpu_gov)
+	if (!dev || !cpu_gov || !cpu_gov->qos_notifier_registered)
 		return 0;
 
 	dev_pm_qos_remove_notifier(dev, &cpu_gov->nb,
 				   DEV_PM_QOS_RESUME_LATENCY);
+	cpu_gov->qos_notifier_registered = false;
 
 	return 0;
 }
@@ -454,15 +421,18 @@ static int lpm_online_cpu(unsigned int cpu)
 {
 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
 	struct device *dev = get_cpu_device(cpu);
+	int ret;
 
 	if (!dev || !cpu_gov)
-		return 0;
+		return -ENODEV;
 
 	cpu_gov->nb.notifier_call = lpm_cpu_qos_notify;
-	dev_pm_qos_add_notifier(dev, &cpu_gov->nb,
-				DEV_PM_QOS_RESUME_LATENCY);
+	ret = dev_pm_qos_add_notifier(dev, &cpu_gov->nb,
+				      DEV_PM_QOS_RESUME_LATENCY);
+	if (!ret)
+		cpu_gov->qos_notifier_registered = true;
 
-	return 0;
+	return ret;
 }
 
 static void ipi_raise(void *ignore, const struct cpumask *mask, const char *unused)
@@ -714,9 +684,18 @@ static void lpm_idle_exit(void *unused, int state, struct cpuidle_device *dev)
 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, dev->cpu);
 
 	if (cpu_gov->enable) {
-		histtimer_cancel();
-		biastimer_cancel();
+		hrtimer_cancel(&cpu_gov->histtimer);
+		hrtimer_cancel(&cpu_gov->biastimer);
+		cpu_gov->bias = 0;
 	}
+}
+
+static void lpm_unregister_idle_traces(void)
+{
+	unregister_trace_ipi_raise(ipi_raise, NULL);
+	unregister_trace_ipi_entry(ipi_entry, NULL);
+	unregister_trace_android_vh_cpu_idle_enter(lpm_idle_enter, NULL);
+	unregister_trace_android_vh_cpu_idle_exit(lpm_idle_exit, NULL);
 }
 
 /**
@@ -759,15 +738,14 @@ static int lpm_enable_device(struct cpuidle_driver *drv,
 		ret = register_trace_prio_android_vh_cpu_idle_exit(
 					lpm_idle_exit, NULL, INT_MIN);
 		if (ret) {
-			unregister_trace_ipi_raise(ipi_raise, NULL);
-			unregister_trace_ipi_entry(ipi_entry, NULL);
-			unregister_trace_android_vh_cpu_idle_enter(
-					lpm_idle_enter, NULL);
-			return ret;
+			goto unregister_idle_enter;
 		}
 
-		if (cluster_gov_ops && cluster_gov_ops->enable)
-			cluster_gov_ops->enable();
+		if (cluster_gov_ops && cluster_gov_ops->enable) {
+			ret = cluster_gov_ops->enable();
+			if (ret)
+				goto unregister_idle_exit;
+		}
 
 		traces_registered = true;
 	}
@@ -779,6 +757,14 @@ static int lpm_enable_device(struct cpuidle_driver *drv,
 	cpu_gov->last_idx = -1;
 
 	return 0;
+
+unregister_idle_exit:
+	unregister_trace_android_vh_cpu_idle_exit(lpm_idle_exit, NULL);
+unregister_idle_enter:
+	unregister_trace_android_vh_cpu_idle_enter(lpm_idle_enter, NULL);
+	unregister_trace_ipi_entry(ipi_entry, NULL);
+	unregister_trace_ipi_raise(ipi_raise, NULL);
+	return ret;
 }
 
 /**
@@ -794,6 +780,9 @@ static void lpm_disable_device(struct cpuidle_driver *drv,
 
 	cpu_gov->enable = false;
 	cpu_gov->last_idx = -1;
+	cpu_gov->bias = 0;
+	hrtimer_cancel(&cpu_gov->histtimer);
+	hrtimer_cancel(&cpu_gov->biastimer);
 	for_each_possible_cpu(cpu) {
 		struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
 
@@ -802,12 +791,7 @@ static void lpm_disable_device(struct cpuidle_driver *drv,
 	}
 
 	if (traces_registered) {
-		unregister_trace_ipi_raise(ipi_raise, NULL);
-		unregister_trace_ipi_entry(ipi_entry, NULL);
-		unregister_trace_android_vh_cpu_idle_enter(
-					lpm_idle_enter, NULL);
-		unregister_trace_android_vh_cpu_idle_exit(
-					lpm_idle_exit, NULL);
+		lpm_unregister_idle_traces();
 		if (cluster_gov_ops && cluster_gov_ops->disable)
 			cluster_gov_ops->disable();
 
@@ -857,24 +841,28 @@ static int __init qcom_lpm_governor_init(void)
 	if (ret)
 		goto cluster_init_fail;
 
-	ret = cpuidle_register_governor(&lpm_governor);
-	if (ret)
-		goto cpuidle_reg_fail;
-
 	ret = register_trace_suspend_resume(qcom_lpm_suspend_trace, NULL);
 	if (ret)
-		goto cpuidle_reg_fail;
+		goto suspend_trace_fail;
 
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "qcom-cpu-lpm",
 				lpm_online_cpu, lpm_offline_cpu);
 	if (ret < 0)
 		goto cpuhp_setup_fail;
+	lpm_cpuhp_state = ret;
+
+	ret = cpuidle_register_governor(&lpm_governor);
+	if (ret)
+		goto cpuidle_reg_fail;
 
 	return 0;
 
+cpuidle_reg_fail:
+	cpuhp_remove_state(lpm_cpuhp_state);
+	lpm_cpuhp_state = -1;
 cpuhp_setup_fail:
 	unregister_trace_suspend_resume(qcom_lpm_suspend_trace, NULL);
-cpuidle_reg_fail:
+	suspend_trace_fail:
 	qcom_cluster_lpm_governor_deinit();
 cluster_init_fail:
 	remove_global_sysfs_nodes();
@@ -882,6 +870,7 @@ sysfs_fail:
 	return ret;
 }
 module_init(qcom_lpm_governor_init);
+
 
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. cpuidle LPM governor");
 MODULE_LICENSE("GPL v2");
