@@ -27,76 +27,98 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/kallsyms.h>
 #include "debug_symbol.h"
-#include "../../staging/android/debug_kinfo.h"
+/* Use the ABI of the built-in producer from this kernel build. */
+#include <drivers/android/debug_kinfo.h>
 
 struct debug_symbol_data {
-	const unsigned long *addresses;
 	const int *offsets;
 	const u8 *names;
 	unsigned int num_syms;
 	unsigned long relative_base;
 	const char *token_table;
 	const u16 *token_index;
-	const unsigned int *markers;
 };
 
-static struct debug_symbol_data debug_symbol;
 static void *debug_symbol_vaddr;
 
-int debug_symbol_avaliable(void)
+static int debug_symbol_get_data(struct debug_symbol_data *symbols)
 {
 	struct kernel_all_info *kainfo;
-	struct kernel_info *kinfo;
+	struct kernel_info info;
+	u32 expected_checksum, checksum = 0, word;
+	size_t offset;
 
 	if (!debug_symbol_vaddr)
 		return -EINVAL;
 
 	kainfo = (struct kernel_all_info *)debug_symbol_vaddr;
-	kinfo = &(kainfo->info);
-
-	if (kainfo->magic_number != DEBUG_KINFO_MAGIC) {
+	if (READ_ONCE(kainfo->magic_number) != DEBUG_KINFO_MAGIC) {
 		pr_debug("debug_symbol is not available now\n");
 		return -EPROBE_DEFER;
 	}
 
-	if (!debug_symbol.addresses) {
-		debug_symbol.addresses = (unsigned long *)
-						__phys_to_kimg(kinfo->_addresses_pa);
-		debug_symbol.offsets = (int *)
-						__phys_to_kimg(kinfo->_offsets_pa);
-		debug_symbol.names = (u8 *)
-						__phys_to_kimg(kinfo->_names_pa);
-		debug_symbol.num_syms = kinfo->num_syms;
-		debug_symbol.relative_base =
-						__phys_to_kimg(kinfo->_relative_pa);
-		debug_symbol.token_table = (char *)
-						__phys_to_kimg(kinfo->_token_table_pa);
-		debug_symbol.token_index = (u16 *)
-						__phys_to_kimg(kinfo->_token_index_pa);
-		debug_symbol.markers = (unsigned int *)
-						__phys_to_kimg(kinfo->_markers_pa);
+	/* The producer can update build_info and its checksum after publication. */
+	expected_checksum = READ_ONCE(kainfo->combined_checksum);
+	smp_rmb();
+	memcpy(&info, &kainfo->info, sizeof(info));
+	smp_rmb();
+	if (READ_ONCE(kainfo->magic_number) != DEBUG_KINFO_MAGIC ||
+	    READ_ONCE(kainfo->combined_checksum) != expected_checksum)
+		return -EPROBE_DEFER;
+	for (offset = 0; offset < sizeof(info); offset += sizeof(word)) {
+		memcpy(&word, (const u8 *)&info + offset, sizeof(word));
+		checksum ^= word;
 	}
+	if (checksum != expected_checksum)
+		return -EPROBE_DEFER;
+	if (!info.num_syms || info.bit_per_long != BITS_PER_LONG ||
+	    info.name_len != KSYM_NAME_LEN || !info._relative_pa ||
+	    !info._offsets_pa || !info._names_pa ||
+	    !info._token_table_pa || !info._token_index_pa)
+		return -EINVAL;
+
+	/* 6.18 always stores unsigned offsets from kallsyms_relative_base. */
+	symbols->offsets = (const int *)__phys_to_kimg(info._offsets_pa);
+	symbols->names = (const u8 *)__phys_to_kimg(info._names_pa);
+	symbols->num_syms = info.num_syms;
+	symbols->relative_base = __phys_to_kimg(info._relative_pa);
+	symbols->token_table = (const char *)__phys_to_kimg(info._token_table_pa);
+	symbols->token_index = (const u16 *)__phys_to_kimg(info._token_index_pa);
 
 	return 0;
+}
+
+int debug_symbol_avaliable(void)
+{
+	struct debug_symbol_data symbols;
+
+	return debug_symbol_get_data(&symbols);
 }
 EXPORT_SYMBOL(debug_symbol_avaliable);
 
 /* In line with kallsyms_expand_symbol from kernel/kallsyms.c */
-static unsigned int debug_symbol_expand_symbol(unsigned int off,
+static unsigned int debug_symbol_expand_symbol(const struct debug_symbol_data *symbols,
+					   unsigned int off,
 					   char *result, size_t maxlen)
 {
 	int len, skipped_first = 0;
 	const char *tptr;
 	const u8 *data;
 
-	data = &debug_symbol.names[off];
+	data = &symbols->names[off];
 	len = *data;
 	data++;
 
-	off += len + 1;
+	off++;
+	if (len & 0x80) {
+		len = (len & 0x7f) | (*data << 7);
+		data++;
+		off++;
+	}
+	off += len;
 
 	while (len) {
-		tptr = &debug_symbol.token_table[debug_symbol.token_index[*data]];
+		tptr = &symbols->token_table[symbols->token_index[*data]];
 		data++;
 		len--;
 
@@ -121,18 +143,10 @@ tail:
 }
 
 /* In line with kallsyms_sym_address from kernel/kallsyms.c */
-static unsigned long debug_symbol_sym_address(int idx)
+static unsigned long debug_symbol_sym_address(const struct debug_symbol_data *symbols,
+					      int idx)
 {
-	if (!IS_ENABLED(CONFIG_KALLSYMS_BASE_RELATIVE))
-		return debug_symbol.addresses[idx];
-
-	if (!IS_ENABLED(CONFIG_KALLSYMS_ABSOLUTE_PERCPU))
-		return debug_symbol.relative_base + (u32)debug_symbol.offsets[idx];
-
-	if (debug_symbol.offsets[idx] >= 0)
-		return debug_symbol.offsets[idx];
-
-	return debug_symbol.relative_base - 1 - debug_symbol.offsets[idx];
+	return symbols->relative_base + (u32)symbols->offsets[idx];
 }
 
 /* In line with cleanup_symbol_name from kernel/kallsyms.c */
@@ -166,21 +180,22 @@ static bool cleanup_symbol_name(char *s)
 /* In line with kallsyms_lookup_name from kernel/kallsyms.c */
 unsigned long debug_symbol_lookup_name(const char *name)
 {
+	struct debug_symbol_data symbols;
 	char namebuf[KSYM_NAME_LEN];
 	unsigned long i;
 	unsigned int off;
 
-	if (!*name)
+	if (!name || !*name || debug_symbol_get_data(&symbols))
 		return 0;
 
-	for (i = 0, off = 0; i < debug_symbol.num_syms; i++) {
-		off = debug_symbol_expand_symbol(off, namebuf, ARRAY_SIZE(namebuf));
+	for (i = 0, off = 0; i < symbols.num_syms; i++) {
+		off = debug_symbol_expand_symbol(&symbols, off, namebuf, ARRAY_SIZE(namebuf));
 
 		if (strcmp(namebuf, name) == 0)
-			return debug_symbol_sym_address(i);
+			return debug_symbol_sym_address(&symbols, i);
 
 		if (cleanup_symbol_name(namebuf) && strcmp(namebuf, name) == 0)
-			return debug_symbol_sym_address(i);
+			return debug_symbol_sym_address(&symbols, i);
 	}
 	return 0;
 }
@@ -188,24 +203,34 @@ EXPORT_SYMBOL(debug_symbol_lookup_name);
 
 static int __init debug_symbol_init(void)
 {
-	struct device_node *rmem_node;
+	struct device_node *node, *rmem_node;
 	struct reserved_mem *rmem;
 
-	rmem_node = of_find_compatible_node(NULL, NULL, "google,debug-kinfo");
-	if (!rmem_node) {
+	node = of_find_compatible_node(NULL, NULL, "google,debug-kinfo");
+	if (!node) {
 		pr_err("cannot get compatible node\n");
 		goto out;
 	}
 
-	rmem_node = of_parse_phandle(rmem_node, "memory-region", 0);
+	rmem_node = of_parse_phandle(node, "memory-region", 0);
+	of_node_put(node);
 	if (!rmem_node) {
 		pr_err("cannot get memory region\n");
 		goto out;
 	}
 
 	rmem = of_reserved_mem_lookup(rmem_node);
+	of_node_put(rmem_node);
 	if (!rmem) {
 		pr_err("cannot get reserved memory\n");
+		goto out;
+	}
+	if (!rmem->base || rmem->size < sizeof(struct kernel_all_info)) {
+		pr_err("reserved memory is too small for kernel information\n");
+		goto out;
+	}
+	if (rmem->priv) {
+		debug_symbol_vaddr = rmem->priv;
 		goto out;
 	}
 
@@ -216,7 +241,8 @@ static int __init debug_symbol_init(void)
 	}
 
 	memset(debug_symbol_vaddr, 0, sizeof(struct kernel_all_info));
-	rmem->priv = debug_symbol_vaddr;
+	/* The built-in producer retains this mapping for the rest of the boot. */
+	WRITE_ONCE(rmem->priv, debug_symbol_vaddr);
 
 out:
 	return 0;
