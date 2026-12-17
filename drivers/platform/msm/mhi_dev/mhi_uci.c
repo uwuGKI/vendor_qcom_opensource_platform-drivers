@@ -1250,7 +1250,7 @@ static void  mhi_parse_state(char *buf, int *nbytes, uint32_t info)
 	}
 }
 
-static int mhi_state_uevent(struct device *dev, struct kobj_uevent_env *env)
+static int mhi_state_uevent(const struct device *dev, struct kobj_uevent_env *env)
 {
 	int rc, nbytes = 0;
 	uint32_t info = 0, i;
