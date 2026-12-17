@@ -26,7 +26,7 @@
 #if IS_ENABLED(CONFIG_QSEECOM_PROXY)
 #include <linux/qseecom_kernel.h>
 #else
-#include "misc/qseecom_kernel.h"
+#include <linux/qseecom_kernel.h>
 #endif
 
 #define HDCP2P2_APP_NAME      "hdcp2p2"
