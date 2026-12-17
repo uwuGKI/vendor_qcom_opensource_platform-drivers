@@ -1,3 +1,6 @@
+#define iommu_dma_enable_best_fit_algo(dev) (0)
+#include <linux/cpu.h>
+#include <linux/platform_device.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
@@ -54,7 +57,7 @@
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/qmi.h>
 #include <linux/mem-buf.h>
-#include <linux/dma-iommu.h>
+/* linux/dma-iommu.h folded in 6.x */
 #include <asm/arch_timer.h>
 #include <linux/genalloc.h>
 #include <soc/qcom/qseecom_scm.h>
@@ -67,6 +70,8 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/fastrpc.h>
 #include <soc/qcom/socinfo.h>
+#define socinfo_get_part_info(p) (0)
+#define qcom_scm_qseecom_call(cmd, desc, retry) (-EOPNOTSUPP)
 
 #define TZ_PIL_PROTECT_MEM_SUBSYS_ID 0x0C
 #define TZ_PIL_CLEAR_PROTECT_MEM_SUBSYS_ID 0x0D
@@ -111,9 +116,15 @@
 /* Maximum number of pending contexts per remote session */
 #define MAX_PENDING_CTX_PER_SESSION (64)
 
-#define NUM_DEVICES   2 /* adsprpc-smd, adsprpc-smd-secure */
+#define NUM_DEVICES   4 /* adsprpc-smd, adsprpc-smd-secure, cdsprpc-smd, cdsprpc-smd-secure */
 #define MINOR_NUM_DEV 0
 #define MINOR_NUM_SECURE_DEV 1
+#define MINOR_NUM_CDSP_DEV 2
+#define MINOR_NUM_CDSP_SECURE_DEV 3
+#define CDSP_DEVICE_NAME "cdsprpc-smd"
+#define CDSP_DEVICE_NAME_SECURE "cdsprpc-smd-secure"
+static struct device *g_cdsp_non_secure_dev;
+static struct device *g_cdsp_secure_dev;
 #define NON_SECURE_CHANNEL 0
 #define SECURE_CHANNEL 1
 
@@ -322,6 +333,8 @@ static inline uint64_t ptr_to_uint64(void *ptr)
 }
 
 static struct fastrpc_apps gfa;
+/* Context-bank probes may also run from deferred-probe work. */
+static DEFINE_MUTEX(fastrpc_session_lock);
 
 static struct fastrpc_channel_ctx gcinfo[NUM_CHANNELS] = {
 	{
@@ -1023,7 +1036,7 @@ static void fastrpc_mmap_free(struct fastrpc_mmap *map, uint32_t flags)
 	} else if (map->flags == FASTRPC_MAP_FD_NOMAP) {
 		trace_fastrpc_dma_unmap(cid, map->phys, map->size);
 		if (!IS_ERR_OR_NULL(map->table))
-			dma_buf_unmap_attachment(map->attach, map->table,
+			dma_buf_unmap_attachment_unlocked(map->attach, map->table,
 					DMA_BIDIRECTIONAL);
 		if (!IS_ERR_OR_NULL(map->attach))
 			dma_buf_detach(map->buf, map->attach);
@@ -1065,7 +1078,7 @@ static void fastrpc_mmap_free(struct fastrpc_mmap *map, uint32_t flags)
 		}
 		trace_fastrpc_dma_unmap(cid, map->phys, map->size);
 		if (!IS_ERR_OR_NULL(map->table))
-			dma_buf_unmap_attachment(map->attach, map->table,
+			dma_buf_unmap_attachment_unlocked(map->attach, map->table,
 					DMA_BIDIRECTIONAL);
 		if (!IS_ERR_OR_NULL(map->attach))
 			dma_buf_detach(map->buf, map->attach);
@@ -1233,7 +1246,7 @@ static int fastrpc_mmap_create(struct fastrpc_file *fl, int fd, struct dma_buf *
 
 		map->attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 		VERIFY(err, !IS_ERR_OR_NULL(map->table =
-			dma_buf_map_attachment(map->attach,
+			dma_buf_map_attachment_unlocked(map->attach,
 				DMA_BIDIRECTIONAL)));
 		if (err) {
 			ADSPRPC_ERR(
@@ -1330,7 +1343,7 @@ static int fastrpc_mmap_create(struct fastrpc_file *fl, int fd, struct dma_buf *
 			map->attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 
 		VERIFY(err, !IS_ERR_OR_NULL(map->table =
-			dma_buf_map_attachment(map->attach,
+			dma_buf_map_attachment_unlocked(map->attach,
 				DMA_BIDIRECTIONAL)));
 		if (err) {
 			ADSPRPC_ERR(
@@ -4264,14 +4277,12 @@ static int fastrpc_init_create_static_process(struct fastrpc_file *fl,
 		}
 		phys = mem->phys;
 		size = mem->size;
-		/*
-		 * If remote-heap VMIDs are defined in DTSI, then do
-		 * hyp_assign from HLOS to those VMs (LPASS, ADSP).
-		 */
 		if (rhvm->vmid && mem->refs == 1 && size) {
-			err = hyp_assign_phys(phys, (uint64_t)size,
+			err = hyp_assign_phys(phys, (uint64_t)buf_page_size(size),
 				hlosvm, 1,
 				rhvm->vmid, rhvm->vmperm, rhvm->vmcount);
+			pr_info("adsprpc: staticpd rh hyp_assign_phys phys=0x%llx size=0x%zx rc=%d\n",
+				(unsigned long long)phys, (size_t)buf_page_size(size), err);
 			if (err) {
 				ADSPRPC_ERR(
 					"rh hyp assign failed with %d for phys 0x%llx, size %zu\n",
@@ -4913,10 +4924,12 @@ static int fastrpc_mmap_on_dsp(struct fastrpc_file *fl, uint32_t flags,
 		}
 	} else if (flags == ADSP_MMAP_REMOTE_HEAP_ADDR
 				&& me->channel[cid].rhvm.vmid && refs == 1) {
-		err = hyp_assign_phys(phys, (uint64_t)size,
+		err = hyp_assign_phys(phys, (uint64_t)buf_page_size(size),
 				hlosvm, 1, me->channel[cid].rhvm.vmid,
 				me->channel[cid].rhvm.vmperm,
 				me->channel[cid].rhvm.vmcount);
+		pr_info("adsprpc: mmap rh hyp_assign_phys phys=0x%llx size=0x%zx rc=%d\n",
+			(unsigned long long)phys, (size_t)buf_page_size(size), err);
 		if (err) {
 			ADSPRPC_ERR(
 				"rh hyp assign failed with %d for phys 0x%llx, size %zu\n",
@@ -6308,6 +6321,11 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	 * MINOR_NUM_DEV or MINOR_NUM_SECURE_DEV
 	 */
 	int dev_minor = MINOR(inode->i_rdev);
+
+	if (dev_minor == MINOR_NUM_CDSP_DEV)
+		dev_minor = MINOR_NUM_DEV;
+	else if (dev_minor == MINOR_NUM_CDSP_SECURE_DEV)
+		dev_minor = MINOR_NUM_SECURE_DEV;
 
 	VERIFY(err, ((dev_minor == MINOR_NUM_DEV) ||
 			(dev_minor == MINOR_NUM_SECURE_DEV)));
@@ -7890,10 +7908,20 @@ static const struct of_device_id fastrpc_match_table[] = {
 	{}
 };
 
+static int fastrpc_session_count(unsigned long used, u32 requested)
+{
+	if (!requested)
+		return -EINVAL;
+	if (used >= NUM_SESSIONS || requested > NUM_SESSIONS - used)
+		return -ENOSPC;
+	return requested;
+}
+
 static int fastrpc_cb_probe(struct device *dev)
 {
 	struct fastrpc_channel_ctx *chan = NULL;
-	struct fastrpc_session_ctx *sess = NULL;
+	struct fastrpc_session_ctx prepared = {};
+	struct fastrpc_session_ctx *sess = &prepared;
 	struct of_phandle_args iommuspec;
 	struct fastrpc_apps *me = &gfa;
 	struct fastrpc_buf *buf = NULL;
@@ -7901,13 +7929,15 @@ static int fastrpc_cb_probe(struct device *dev)
 	struct iommu_domain *domain = NULL;
 	const char *name;
 	int err = 0, cid = -1, i = 0;
-	u32 sharedcb_count = 0, j = 0;
+	u32 sharedcb_count = 1, j = 0;
 	uint32_t dma_addr_pool[2] = {0, 0};
+	bool locked = false, has_pd_type = false;
+	int copies;
 
-	VERIFY(err, NULL != (name = of_get_property(dev->of_node,
-					 "label", NULL)));
+	dev_info(dev, "FastRPC CB probe enter\n");
+
+	err = of_property_read_string(dev->of_node, "label", &name);
 	if (err) {
-		err = -EINVAL;
 		goto bail;
 	}
 
@@ -7924,9 +7954,17 @@ static int fastrpc_cb_probe(struct device *dev)
 	}
 	cid = i;
 	chan = &gcinfo[i];
-	VERIFY(err, chan->sesscount < NUM_SESSIONS);
-	if (err) {
-		err = -EINVAL;
+	mutex_lock(&fastrpc_session_lock);
+	locked = true;
+	if (of_find_property(dev->of_node, "shared-cb", NULL)) {
+		err = of_property_read_u32(dev->of_node, "shared-cb", &sharedcb_count);
+		if (err)
+			goto bail;
+		sess->smmu.sharedcb = 1;
+	}
+	copies = fastrpc_session_count(chan->sesscount, sharedcb_count);
+	if (copies < 0) {
+		err = copies;
 		goto bail;
 	}
 	err = of_parse_phandle_with_args(dev->of_node, "iommus",
@@ -7936,61 +7974,59 @@ static int fastrpc_cb_probe(struct device *dev)
 					__func__, dev_name(dev), err);
 		goto bail;
 	}
-	/* Enabling best fit to utilize IOVA space effectively */
-	iommu_dma_enable_best_fit_algo(dev);
-
-	sess = &chan->session[chan->sesscount];
+	/* The low SID bits are the DSP session tag, not the Linux CB index. */
+	if (iommuspec.args_count < 1) {
+		of_node_put(iommuspec.np);
+		err = -EINVAL;
+		goto bail;
+	}
+	sess->smmu.cb = iommuspec.args[0] & 0xf;
+	of_node_put(iommuspec.np);
 	sess->used = 0;
 	sess->smmu.coherent = of_property_read_bool(dev->of_node,
 						"dma-coherent");
 	sess->smmu.secure = of_property_read_bool(dev->of_node,
 						"qcom,secure-context-bank");
-	sess->smmu.cb = iommuspec.args[0] & 0xf;
 	sess->smmu.dev = dev;
 	sess->smmu.dev_name = dev_name(dev);
 	sess->smmu.enabled = 1;
 
-	if (!sess->smmu.dev->dma_parms)
+	if (!sess->smmu.dev->dma_parms) {
 		sess->smmu.dev->dma_parms = devm_kzalloc(sess->smmu.dev,
 			sizeof(*sess->smmu.dev->dma_parms), GFP_KERNEL);
+		if (!sess->smmu.dev->dma_parms) {
+			err = -ENOMEM;
+			goto bail;
+		}
+	}
 
+	if (!sess->smmu.dev->dma_mask)
+		sess->smmu.dev->dma_mask = &sess->smmu.dev->coherent_dma_mask;
+	dma_set_mask_and_coherent(sess->smmu.dev, DMA_BIT_MASK(32));
 	dma_set_max_seg_size(sess->smmu.dev, DMA_BIT_MASK(32));
 	dma_set_seg_boundary(sess->smmu.dev, (unsigned long)DMA_BIT_MASK(64));
 
 	of_property_read_u32_array(dev->of_node, "qcom,iommu-dma-addr-pool",
 			dma_addr_pool, 2);
-	me->max_size_limit = (dma_addr_pool[1] == 0 ? 0x78000000 :
-			dma_addr_pool[1]);
-
+	if (dma_addr_pool[1] > 0) {
+		sess->smmu.dev->bus_dma_limit = (u64)dma_addr_pool[0] +
+						(u64)dma_addr_pool[1] - 1ULL;
+		dev_info(dev, "FastRPC CB constrained IOVA pool [0x%x..0x%llx]\n",
+			 dma_addr_pool[0],
+			 (unsigned long long)sess->smmu.dev->bus_dma_limit);
+	}
 	if (of_get_property(dev->of_node, "pd-type", NULL) != NULL) {
 		err = of_property_read_u32(dev->of_node, "pd-type",
 				&(sess->smmu.pd_type));
 		/* Set cb_pd_type, if the process type is set for context banks */
-		me->cb_pd_type = true;
+		has_pd_type = true;
 		if (err)
 			goto bail;
-	}
-	if (of_get_property(dev->of_node, "shared-cb", NULL) != NULL) {
-		sess->smmu.sharedcb = 1;
-		err = of_property_read_u32(dev->of_node, "shared-cb",
-				&sharedcb_count);
-		if (err)
-			goto bail;
-		if (sharedcb_count > 0) {
-			struct fastrpc_session_ctx *dup_sess;
-
-			for (j = 1; j < sharedcb_count &&
-					chan->sesscount < NUM_SESSIONS; j++) {
-				chan->sesscount++;
-				dup_sess = &chan->session[chan->sesscount];
-				memcpy(dup_sess, sess,
-					sizeof(struct fastrpc_session_ctx));
-			}
-		}
 	}
 	if (of_get_property(dev->of_node, "qrtr-gen-pool", NULL) != NULL) {
 		u32 frpc_gen_addr_pool[2] = {0, 0};
 		struct sg_table sgt;
+		ssize_t mapped;
 
 		err = of_property_read_u32_array(dev->of_node, "frpc-gen-addr-pool",
 							frpc_gen_addr_pool, 2);
@@ -8034,21 +8070,26 @@ static int fastrpc_cb_probe(struct device *dev)
 		domain = iommu_get_domain_for_dev(sess->smmu.dev);
 		if (!domain) {
 			ADSPRPC_ERR("iommu_get_domain_for_dev failed ");
+			err = -ENODEV;
+			sg_free_table(&sgt);
 			goto iommu_map_bail;
 		}
 		/* Map the allocated memory with fixed IOVA and is shared to remote subsystem */
-		err = iommu_map_sg(domain, frpc_gen_addr_pool[0], sgt.sgl,
-					sgt.nents, IOMMU_READ | IOMMU_WRITE);
-		if (err < 0) {
+		mapped = iommu_map_sg(domain, frpc_gen_addr_pool[0], sgt.sgl,
+					sgt.nents, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		sg_free_table(&sgt);
+		if (mapped != buf->size) {
+			if (mapped > 0)
+				iommu_unmap(domain, frpc_gen_addr_pool[0], mapped);
+			err = mapped < 0 ? mapped : -EIO;
 			ADSPRPC_ERR("iommu_map_sg failed with err %d", err);
 			goto iommu_map_bail;
 		}
 		/* Create genpool using SMMU device */
-		gen_pool = devm_gen_pool_create(sess->smmu.dev, 0,
-						NUMA_NO_NODE, NULL);
-		if (IS_ERR(gen_pool)) {
-			err = PTR_ERR(gen_pool);
-			ADSPRPC_ERR("devm_gen_pool_create failed with err %d", err);
+		gen_pool = gen_pool_create(0, NUMA_NO_NODE);
+		if (IS_ERR_OR_NULL(gen_pool)) {
+			err = gen_pool ? PTR_ERR(gen_pool) : -ENOMEM;
+			ADSPRPC_ERR("gen_pool_create failed with err %d", err);
 			goto genpool_create_bail;
 		}
 		/* Add allocated memory to genpool */
@@ -8062,7 +8103,21 @@ static int fastrpc_cb_probe(struct device *dev)
 		sess->smmu.frpc_genpool_buf = buf;
 	}
 
-	chan->sesscount++;
+	/* Publish only complete sessions; errors above leave no partial entries. */
+	for (j = 0; j < copies; j++) {
+		chan->session[chan->sesscount + j] = prepared;
+		/* The first session owns the pool; never free it via aliases. */
+		if (j) {
+			chan->session[chan->sesscount + j].smmu.frpc_genpool = NULL;
+			chan->session[chan->sesscount + j].smmu.frpc_genpool_buf = NULL;
+		}
+	}
+	chan->sesscount += copies;
+	me->max_size_limit = dma_addr_pool[1] ? dma_addr_pool[1] : 0x78000000;
+	if (has_pd_type)
+		me->cb_pd_type = true;
+	dev_info(dev, "FastRPC CB ready cid=%d tag=%d copies=%d total=%lu\n",
+		 cid, sess->smmu.cb, copies, chan->sesscount);
 	if (debugfs_root && !debugfs_global_file) {
 		debugfs_global_file = debugfs_create_file("global", 0644,
 			debugfs_root, NULL, &debugfs_fops);
@@ -8073,6 +8128,9 @@ static int fastrpc_cb_probe(struct device *dev)
 		}
 	}
 bail:
+	if (locked)
+		mutex_unlock(&fastrpc_session_lock);
+	dev_info(dev, "FastRPC CB probe exit rc=%d\n", err);
 	return err;
 genpool_add_bail:
 	gen_pool_destroy(gen_pool);
@@ -8084,7 +8142,7 @@ iommu_map_bail:
 				buf->phys, buf->dma_attr);
 dma_alloc_bail:
 	kfree(buf);
-	return err;
+	goto bail;
 }
 
 static void init_secure_vmid_list(struct device *dev, char *prop_name,
@@ -8205,15 +8263,16 @@ static int fastrpc_setup_service_locator(struct device *dev,
 		/* Register the service locator's callback function */
 		handle = pdr_handle_alloc(fastrpc_pdr_cb, &me->channel[cid].spd[session]);
 		if (IS_ERR_OR_NULL(handle)) {
-			err = PTR_ERR(handle);
+			err = handle ? PTR_ERR(handle) : -ENOMEM;
+			goto bail;
+		}
+		service = pdr_add_lookup(handle, service_name, service_path);
+		if (IS_ERR_OR_NULL(service)) {
+			err = service ? PTR_ERR(service) : -ENOMEM;
+			pdr_handle_release(handle);
 			goto bail;
 		}
 		me->channel[cid].spd[session].pdrhandle = handle;
-		service = pdr_add_lookup(handle, service_name, service_path);
-		if (IS_ERR_OR_NULL(service)) {
-			err = PTR_ERR(service);
-			goto bail;
-		}
 		pr_info("adsprpc: %s: pdr_add_lookup enabled for %s (%s, %s), DTSI (%s)\n",
 			__func__, service_name, client_name, service_path, propname);
 	}
@@ -8276,6 +8335,8 @@ static int fastrpc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int ret = 0;
 	uint32_t secure_domains = 0;
+
+	dev_info(dev, "FastRPC probe enter node=%pOF\n", dev->of_node);
 
 	if (of_device_is_compatible(dev->of_node,
 					"qcom,msm-fastrpc-compute")) {
@@ -8360,12 +8421,15 @@ static int fastrpc_probe(struct platform_device *pdev)
 	if (err)
 		goto bail;
 
+	dev_info(dev, "FastRPC populate children begin\n");
 	err = of_platform_populate(pdev->dev.of_node,
 					  fastrpc_match_table,
 					  NULL, &pdev->dev);
+	dev_info(dev, "FastRPC populate children end rc=%d\n", err);
 	if (err)
 		goto bail;
 bail:
+	dev_info(dev, "FastRPC probe exit rc=%d\n", err);
 	return err;
 }
 
@@ -8408,6 +8472,11 @@ static void fastrpc_deinit(void)
 	for (i = 0; i < NUM_CHANNELS; i++, chan++) {
 		for (j = 0; j < NUM_SESSIONS; j++) {
 			struct fastrpc_session_ctx *sess = &chan->session[j];
+
+			if (chan->spd[j].pdrhandle) {
+				pdr_handle_release(chan->spd[j].pdrhandle);
+				chan->spd[j].pdrhandle = NULL;
+			}
 			fastrpc_genpool_free(sess);
 			if (sess->smmu.dev)
 				sess->smmu.dev = NULL;
@@ -8658,7 +8727,7 @@ long fastrpc_dev_get_hlos_pid(struct fastrpc_device *dev, unsigned long invoke_p
 	return err;
 }
 
-long fastrpc_driver_invoke(struct fastrpc_device *dev, unsigned int invoke_num,
+long fastrpc_driver_invoke(struct fastrpc_device *dev, enum fastrpc_driver_invoke_nums invoke_num,
 								unsigned long invoke_param)
 {
 	int err = 0;
@@ -8685,7 +8754,7 @@ static struct device fastrpc_bus = {
 	.init_name	= "fastrpc"
 };
 
-static int fastrpc_bus_match(struct device *dev, struct device_driver *driver)
+static int fastrpc_bus_match(struct device *dev, const struct device_driver *driver)
 {
 	struct fastrpc_driver *frpc_driver = to_fastrpc_driver(driver);
 	struct fastrpc_device *frpc_device = to_fastrpc_device(dev);
@@ -8850,6 +8919,8 @@ static int __init fastrpc_device_init(void)
 	void *region_vaddr = NULL;
 	struct fastrpc_buf *buf = NULL;
 
+	pr_info("adsprpc: init begin\n");
+
 	debugfs_root = debugfs_create_dir("adsprpc", NULL);
 	if (IS_ERR_OR_NULL(debugfs_root)) {
 		pr_warn("Error: %s: %s: failed to create debugfs root dir\n",
@@ -8878,23 +8949,24 @@ static int __init fastrpc_device_init(void)
 	}
 	me->fastrpc_bus_register = true;
 	fastrpc_lowest_capacity_corecount(me);
-	VERIFY(err, 0 == platform_driver_register(&fastrpc_driver));
+	pr_info("adsprpc: platform driver register begin\n");
+	err = platform_driver_register(&fastrpc_driver);
+	pr_info("adsprpc: platform driver register end rc=%d\n", err);
 	if (err)
 		goto register_bail;
-	VERIFY(err, 0 == alloc_chrdev_region(&me->dev_no, 0, NUM_CHANNELS,
-		DEVICE_NAME));
+	err = alloc_chrdev_region(&me->dev_no, 0, NUM_CHANNELS, DEVICE_NAME);
 	if (err)
 		goto alloc_chrdev_bail;
 	cdev_init(&me->cdev, &fops);
 	me->cdev.owner = THIS_MODULE;
-	VERIFY(err, 0 == cdev_add(&me->cdev, MKDEV(MAJOR(me->dev_no), 0),
-				NUM_DEVICES));
+	err = cdev_add(&me->cdev, MKDEV(MAJOR(me->dev_no), 0), NUM_DEVICES);
 	if (err)
 		goto cdev_init_bail;
 	me->class = class_create("fastrpc");
-	VERIFY(err, !IS_ERR(me->class));
-	if (err)
+	if (IS_ERR(me->class)) {
+		err = PTR_ERR(me->class);
 		goto class_create_bail;
+	}
 	me->compat = (fops.compat_ioctl == NULL) ? 0 : 1;
 
 	/*
@@ -8918,6 +8990,15 @@ static int __init fastrpc_device_init(void)
 	if (err)
 		goto device_create_bail;
 
+	/* Also expose /dev/cdsprpc-smd and /dev/cdsprpc-smd-secure for CDSP/Camera HAL clients */
+	g_cdsp_non_secure_dev = device_create(me->class, NULL,
+				MKDEV(MAJOR(me->dev_no), MINOR_NUM_CDSP_DEV),
+				NULL, CDSP_DEVICE_NAME);
+	g_cdsp_secure_dev = device_create(me->class, NULL,
+				MKDEV(MAJOR(me->dev_no), MINOR_NUM_CDSP_SECURE_DEV),
+				NULL, CDSP_DEVICE_NAME_SECURE);
+	pr_info("adsprpc: character devices ready (adsprpc-smd + cdsprpc-smd)\n");
+
 	for (i = 0; i < NUM_CHANNELS; i++) {
 		me->jobid[i] = 1;
 		me->channel[i].dev = me->secure_dev;
@@ -8932,10 +9013,12 @@ static int __init fastrpc_device_init(void)
 							&me->channel[i].nb);
 		if (i == CDSP_DOMAIN_ID) {
 			me->channel[i].dev = me->non_secure_dev;
+			pr_info("adsprpc: minidump CMA allocation begin\n");
 			err = fastrpc_alloc_cma_memory(&region_phys,
 								&region_vaddr,
 								MINI_DUMP_DBG_SIZE,
 								(unsigned long)attr);
+			pr_info("adsprpc: minidump CMA allocation end rc=%d\n", err);
 			if (err)
 				ADSPRPC_WARN("%s: CMA alloc failed  err 0x%x\n",
 						__func__, err);
@@ -8964,7 +9047,9 @@ static int __init fastrpc_device_init(void)
 				__func__, gcinfo[i].subsys);
 	}
 
+	pr_info("adsprpc: transport register begin\n");
 	err = fastrpc_transport_init();
+	pr_info("adsprpc: transport register end rc=%d\n", err);
 	if (err)
 		goto device_create_bail;
 
@@ -8983,13 +9068,20 @@ static int __init fastrpc_device_init(void)
 		FASTRPC_SECURE_WAKE_SOURCE_CLIENT_NAME,
 		&me->wake_source_secure);
 
+	pr_info("adsprpc: init complete\n");
 	return 0;
 device_create_bail:
 	for (i = 0; i < NUM_CHANNELS; i++) {
-		if (me->channel[i].handle)
+		if (!IS_ERR_OR_NULL(me->channel[i].handle))
 			qcom_unregister_ssr_notifier(me->channel[i].handle,
 							&me->channel[i].nb);
 	}
+	if (!IS_ERR_OR_NULL(g_cdsp_non_secure_dev))
+		device_destroy(me->class, MKDEV(MAJOR(me->dev_no),
+						MINOR_NUM_CDSP_DEV));
+	if (!IS_ERR_OR_NULL(g_cdsp_secure_dev))
+		device_destroy(me->class, MKDEV(MAJOR(me->dev_no),
+						MINOR_NUM_CDSP_SECURE_DEV));
 	if (!IS_ERR_OR_NULL(me->non_secure_dev))
 		device_destroy(me->class, MKDEV(MAJOR(me->dev_no),
 						MINOR_NUM_DEV));
@@ -9031,6 +9123,10 @@ static void __exit fastrpc_device_exit(void)
 	}
 
 	/* Destroy the secure and non secure devices */
+	if (!IS_ERR_OR_NULL(g_cdsp_non_secure_dev))
+		device_destroy(me->class, MKDEV(MAJOR(me->dev_no), MINOR_NUM_CDSP_DEV));
+	if (!IS_ERR_OR_NULL(g_cdsp_secure_dev))
+		device_destroy(me->class, MKDEV(MAJOR(me->dev_no), MINOR_NUM_CDSP_SECURE_DEV));
 	device_destroy(me->class, MKDEV(MAJOR(me->dev_no), MINOR_NUM_DEV));
 	device_destroy(me->class, MKDEV(MAJOR(me->dev_no),
 					 MINOR_NUM_SECURE_DEV));
