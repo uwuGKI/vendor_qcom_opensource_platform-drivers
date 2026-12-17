@@ -74,6 +74,7 @@ static inline int md_region_num(const char *name, int *seqno)
 
 static int md_smem_init_md_table(void)
 {
+	struct md_ss_region *regions;
 	size_t size;
 	int ret = 0;
 
@@ -82,7 +83,7 @@ static int md_smem_init_md_table(void)
 					  SBL_MINIDUMP_SMEM_ID, &size);
 	if (IS_ERR_OR_NULL(md_global_toc)) {
 		pr_err("SMEM is not initialized\n");
-		return PTR_ERR(md_global_toc);
+		return md_global_toc ? PTR_ERR(md_global_toc) : -ENODEV;
 	}
 
 	/*Check global minidump support initialization */
@@ -91,18 +92,23 @@ static int md_smem_init_md_table(void)
 		return -ENODEV;
 	}
 
+	regions = kcalloc(MAX_NUM_ENTRIES, sizeof(*regions), GFP_KERNEL);
+	if (!regions)
+		return -ENOMEM;
+
 	minidump_table.md_gbl_toc = md_global_toc;
 	minidump_table.revision = md_global_toc->md_revision;
 	md_ss_toc = &md_global_toc->md_ss_toc[MD_SS_HLOS_ID];
 
+	/* Do not expose the new table until its ELF header is complete. */
+	md_ss_toc->md_ss_toc_init = 0;
+	md_ss_toc->md_ss_enable_status = MD_SS_DISABLED;
+	wmb();
 	md_ss_toc->encryption_status = MD_SS_ENCR_DONE;
 	md_ss_toc->encryption_required = MD_SS_ENCR_NOTREQ;
 
 	minidump_table.md_ss_toc = md_ss_toc;
-	minidump_table.md_regions = kzalloc((MAX_NUM_ENTRIES *
-							sizeof(struct md_ss_region)), GFP_KERNEL);
-	if (!minidump_table.md_regions)
-		return -ENOMEM;
+	minidump_table.md_regions = regions;
 
 	md_ss_toc->md_ss_smem_regions_baseptr =
 		virt_to_phys(minidump_table.md_regions);
@@ -110,6 +116,24 @@ static int md_smem_init_md_table(void)
 	md_ss_toc->ss_region_count = 1;
 
 	return ret;
+}
+
+static void md_smem_cleanup_md_table(void)
+{
+	if (minidump_table.md_ss_toc) {
+		minidump_table.md_ss_toc->md_ss_toc_init = 0;
+		minidump_table.md_ss_toc->md_ss_enable_status = MD_SS_DISABLED;
+		wmb();
+		minidump_table.md_ss_toc->ss_region_count = 0;
+		minidump_table.md_ss_toc->md_ss_smem_regions_baseptr = 0;
+		wmb();
+	}
+	kfree(minidump_table.md_regions);
+	minidump_table.md_regions = NULL;
+	minidump_table.md_ss_toc = NULL;
+	minidump_table.md_gbl_toc = NULL;
+	md_ss_toc = NULL;
+	md_global_toc = NULL;
 }
 
 /* Update Mini dump table in SMEM */
@@ -148,9 +172,6 @@ static int md_smem_add_pending_entry(struct list_head *pending_list)
 	/* Add pending entries to HLOS TOC */
 	spin_lock_irqsave(&mdt_lock, flags);
 
-	minidump_table.md_ss_toc->md_ss_toc_init = 1;
-	minidump_table.md_ss_toc->md_ss_enable_status = MD_SS_ENABLED;
-
 	region_number = 0;
 	list_for_each_entry_safe(pending_region, tmp, pending_list, list) {
 		/* Add pending entry to minidump table and ss toc */
@@ -162,6 +183,11 @@ static int md_smem_add_pending_entry(struct list_head *pending_list)
 		kfree(pending_region);
 		region_number++;
 	}
+	/* Publish only after every region and ELF entry has been populated. */
+	wmb();
+	minidump_table.md_ss_toc->md_ss_enable_status = MD_SS_ENABLED;
+	wmb();
+	minidump_table.md_ss_toc->md_ss_toc_init = 1;
 	spin_unlock_irqrestore(&mdt_lock, flags);
 
 	return 0;
@@ -397,6 +423,7 @@ out:
 
 static const struct md_ops md_smem_ops = {
 	.init_md_table			= md_smem_init_md_table,
+	.cleanup_md_table		= md_smem_cleanup_md_table,
 	.add_pending_entry		= md_smem_add_pending_entry,
 	.reg_kelfhdr_entry		= md_smem_reg_kelfhdr_entry,
 	.get_md_table			= md_smem_get_md_table,

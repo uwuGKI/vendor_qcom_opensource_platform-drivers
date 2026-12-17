@@ -17,6 +17,7 @@
 #include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/utsname.h>
 #include <linux/android_debug_symbols.h>
 #include <soc/qcom/minidump.h>
 #include "minidump_private.h"
@@ -68,7 +69,8 @@ struct md_region md_get_region(char *name)
 {
 	struct md_region tmp = {0};
 
-	tmp = md_core.ops->get_region(name);
+	if (smp_load_acquire(&md_init_done))
+		tmp = md_core.ops->get_region(name);
 
 	return tmp;
 }
@@ -201,6 +203,12 @@ bool msm_minidump_enabled(void)
 }
 EXPORT_SYMBOL(msm_minidump_enabled);
 
+bool msm_minidump_ready(void)
+{
+	return smp_load_acquire(&md_init_done);
+}
+EXPORT_SYMBOL(msm_minidump_ready);
+
 int msm_minidump_get_available_region(void)
 {
 	int res = -EBUSY;
@@ -302,15 +310,31 @@ static int msm_minidump_add_header(void)
 	struct elf_shdr *shdr;
 	struct elf_phdr *phdr;
 	unsigned int strtbl_off, elfh_size, phdr_off;
-	char *banner, *linux_banner;
+	char fallback_banner[sizeof("Linux version  \n") + 2 * __NEW_UTS_LEN];
+	const char *linux_banner;
+	char *banner;
+	size_t banner_size;
+	bool use_uts_banner;
 
 	linux_banner = android_debug_symbol(ADS_LINUX_BANNER);
+	use_uts_banner = !linux_banner;
+	if (use_uts_banner) {
+		const struct new_utsname *uts = init_utsname();
+
+		/* ANDROID_DEBUG_SYMBOLS is absent on the 6.18 kernel. */
+		scnprintf(fallback_banner, sizeof(fallback_banner),
+			  "Linux version %.*s %.*s\n", __NEW_UTS_LEN,
+			  uts->release, __NEW_UTS_LEN, uts->version);
+		linux_banner = fallback_banner;
+		pr_info("Android debug symbols unavailable; using UTS banner copy\n");
+	}
+	banner_size = strlen(linux_banner) + 1;
 	/* Header buffer contains:
 	 * elf header, MAX_NUM_ENTRIES+4 of section and program elf headers,
 	 * string table section and linux banner.
 	 */
 	elfh_size = sizeof(*ehdr) + MAX_STRTBL_SIZE +
-			(strlen(linux_banner) + 1) +
+			banner_size +
 			((sizeof(*shdr) + sizeof(*phdr))
 			 * (MAX_NUM_ENTRIES + 4));
 
@@ -319,8 +343,6 @@ static int msm_minidump_add_header(void)
 	minidump_elfheader.ehdr = kzalloc(elfh_size, GFP_KERNEL);
 	if (!minidump_elfheader.ehdr)
 		return -ENOMEM;
-
-	md_core.ops->reg_kelfhdr_entry(elfh_size);
 
 	ehdr = minidump_elfheader.ehdr;
 	/* Assign section/program headers offset */
@@ -372,11 +394,14 @@ static int msm_minidump_add_header(void)
 
 	/* 4th section is linux banner */
 	banner = (char *)ehdr + strtbl_off + MAX_STRTBL_SIZE;
-	strscpy(banner, linux_banner, MAX_STRTBL_SIZE);
+	memcpy(banner, linux_banner, banner_size);
+	/* The fallback must reference persistent, physically backed storage. */
+	if (use_uts_banner)
+		linux_banner = banner;
 
 	shdr->sh_type = SHT_PROGBITS;
 	shdr->sh_offset = (elf_addr_t)(strtbl_off + MAX_STRTBL_SIZE);
-	shdr->sh_size = strlen(linux_banner) + 1;
+	shdr->sh_size = banner_size;
 	shdr->sh_addr = (elf_addr_t)linux_banner;
 	shdr->sh_entsize = 0;
 	shdr->sh_flags = SHF_WRITE;
@@ -386,12 +411,13 @@ static int msm_minidump_add_header(void)
 	phdr->p_offset = (elf_addr_t)(strtbl_off + MAX_STRTBL_SIZE);
 	phdr->p_vaddr = (elf_addr_t)linux_banner;
 	phdr->p_paddr = virt_to_phys(linux_banner);
-	phdr->p_filesz = phdr->p_memsz = strlen(linux_banner) + 1;
+	phdr->p_filesz = phdr->p_memsz = banner_size;
 	phdr->p_flags = PF_R | PF_W;
 
 	/* Update headers count*/
 	ehdr->e_phnum = 1;
 	ehdr->e_shnum = 4;
+	md_core.ops->reg_kelfhdr_entry(elfh_size);
 
 	return 0;
 }
@@ -409,7 +435,11 @@ int msm_minidump_driver_probe(const struct md_init_data *data)
 	}
 
 	/* First entry would be ELF header */
-	msm_minidump_add_header();
+	ret = msm_minidump_add_header();
+	if (ret) {
+		pr_err("Minidump ELF header initialize failed: %d\n", ret);
+		goto out;
+	}
 
 	ret = md_core.ops->add_pending_entry(&pending_list);
 	if (ret) {
@@ -428,9 +458,19 @@ int msm_minidump_driver_probe(const struct md_init_data *data)
 		CONFIG_MINIDUMP_MAX_ENTRIES);
 
 out:
+	if (ret) {
+		md_core.ops->cleanup_md_table();
+		kfree(minidump_elfheader.ehdr);
+		memset(&minidump_elfheader, 0, sizeof(minidump_elfheader));
+		md_core.ops = NULL;
+	}
 	return ret;
 }
 EXPORT_SYMBOL(msm_minidump_driver_probe);
 
 MODULE_DESCRIPTION("MSM Mini Dump Driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");
+
+int msm_minidump_log_init(void) { return 0; }
