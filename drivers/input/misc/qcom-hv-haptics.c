@@ -1,3 +1,4 @@
+#include <linux/vmalloc.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
@@ -31,7 +32,7 @@
 #include <linux/qpnp/qpnp-pbs.h>
 
 #ifdef CONFIG_HAPTIC_FEEDBACK_MODULE
-#include "../../misc/aw8697_haptic/haptic_feedback.h"
+#include "haptic_feedback.h"
 #endif
 
 #ifndef OPLUS_FEATURE_CHG_BASIC
@@ -56,8 +57,8 @@
 #endif //OPLUS_FEATURE_RICHTAP_SUPPORT
 
 //#ifdef OPLUS_FEATURE_CHG_BASIC
-#undef dev_dbg
-#define dev_dbg dev_err
+//#undef dev_dbg
+//#define dev_dbg dev_err
 //#endif
 #define CREATE_TRACE_POINTS
 #include <trace/events/qcom_haptics.h>
