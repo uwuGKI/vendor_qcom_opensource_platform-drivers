@@ -1,3 +1,5 @@
+#include <linux/pinctrl/consumer.h>
+#include <linux/aer.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2014-2021, The Linux Foundation. All rights reserved.*/
 /* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries. */
@@ -41,7 +43,24 @@
 #include <linux/clk/qcom.h>
 #include <linux/random.h>
 
-#include "../pci.h"
+#include "pci.h"
+struct aer_header_log_regs { unsigned int dw0; unsigned int dw1; unsigned int dw2; unsigned int dw3; };
+static inline int pci_enable_pcie_error_reporting(struct pci_dev *d) { (void)d; return 0; }
+static inline int pci_disable_pcie_error_reporting(struct pci_dev *d) { (void)d; return 0; }
+static inline int pci_cleanup_aer_uncorrect_error_status(struct pci_dev *d) { (void)d; return 0; }
+static inline void *qcom_register_early_ssr_notifier(const char *n, struct notifier_block *nb) { (void)n; (void)nb; return NULL; }
+static inline int qcom_unregister_early_ssr_notifier(void *h, struct notifier_block *nb) { (void)h; (void)nb; return 0; }
+static int __k618_of_pci_bus_range(struct device_node *node, struct resource *res)
+{
+	u32 bus_range[2];
+	if (of_property_read_u32_array(node, "bus-range", bus_range, 2))
+		return -EINVAL;
+	res->flags = IORESOURCE_BUS;
+	res->start = bus_range[0];
+	res->end = bus_range[1];
+	return 0;
+}
+
 
 #define PCIE_VENDOR_ID_QCOM (0x17cb)
 
@@ -2681,7 +2700,7 @@ aer_stats_rootport_attr(aer_rootport_total_err_fatal,
 aer_stats_rootport_attr(aer_rootport_total_err_nonfatal,
 			 rootport_total_nonfatal_errs);
 
-static struct attribute *msm_aer_stats_attrs[] __ro_after_init = {
+static struct attribute *msm_aer_stats_attrs[] = {
 	&dev_attr_aer_dev_correctable.attr,
 	&dev_attr_aer_dev_fatal.attr,
 	&dev_attr_aer_dev_nonfatal.attr,
@@ -5750,7 +5769,7 @@ static int msm_pcie_config_device_info(struct pci_dev *pcidev, void *pdev)
 
 	if (pcie_dev->aer_enable) {
 		if (pci_pcie_type(pcidev) == PCI_EXP_TYPE_ROOT_PORT)
-			pcie_dev->aer_stats = pcidev->aer_stats;
+			pcie_dev->aer_stats = NULL;
 
 		if (pci_enable_pcie_error_reporting(pcidev))
 			PCIE_ERR(pcie_dev,
@@ -6125,7 +6144,7 @@ static void msm_pci_dev_aer_stats_incr(struct pci_dev *pdev,
 	unsigned long status = info->status & ~info->mask;
 	int i, max = -1;
 	u64 *counter = NULL;
-	struct aer_stats *aer_stats = pdev->aer_stats;
+	struct aer_stats *aer_stats = NULL;
 
 	if (!aer_stats)
 		return;
@@ -6155,7 +6174,7 @@ static void msm_pci_dev_aer_stats_incr(struct pci_dev *pdev,
 static void msm_pci_rootport_aer_stats_incr(struct pci_dev *pdev,
 					    struct aer_err_source *e_src)
 {
-	struct aer_stats *aer_stats = pdev->aer_stats;
+	struct aer_stats *aer_stats = NULL;
 
 	if (!aer_stats)
 		return;
