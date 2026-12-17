@@ -125,7 +125,8 @@ int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 	qn = node->data;
 
 	for (i = 0; i < qp->num_voters; i++)
-		qcom_icc_bcm_voter_commit(qp->voters[i]);
+		if (qp->voters[i])
+			qcom_icc_bcm_voter_commit(qp->voters[i]);
 
 	/* Defer setting QoS until the first non-zero bandwidth request. */
 	if (qn && qn->qosbox && !qn->qosbox->initialized &&
@@ -283,7 +284,7 @@ static int enable_qos_deps(struct qcom_icc_provider *qp)
 
 	for (i = 0; i < qp->num_bcms; i++) {
 		bcm = qp->bcms[i];
-		if (bcm_needs_qos_proxy(bcm)) {
+		if (!bcm->disabled && bcm_needs_qos_proxy(bcm) && qp->voters[bcm->voter_idx]) {
 			keepalive = bcm->keepalive;
 			bcm->keepalive = true;
 
@@ -340,7 +341,7 @@ int qcom_icc_rpmh_configure_qos(struct qcom_icc_provider *qp)
 
 	for (i = 0; i < qp->num_nodes; i++) {
 		qnode = qp->nodes[i];
-		if (!qnode)
+		if (!qnode || qnode->disabled)
 			continue;
 
 		if (qnode->qosbox) {
@@ -378,8 +379,10 @@ static bool is_voter_disabled(char *voter)
 	if (!voter)
 		return true;
 
-	if ((strnstr(voter, "disp", strlen(voter)) && socinfo_get_part_info(PART_DISPLAY)) ||
-	    (strnstr(voter, "cam", strlen(voter)) && socinfo_get_part_info(PART_CAMERA)))
+	/* Headless bring-up: skip disp_rsc / cam_rsc BCM voters so mc_virt & gem_noc
+	 * probe without dispcc-kalama / camcc-kalama modules, unblocking USB & UFS! */
+	if (strnstr(voter, "disp", strlen(voter)) ||
+	    strnstr(voter, "cam", strlen(voter)))
 		return true;
 
 	return false;
@@ -540,13 +543,13 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 		provider->aggregate = qcom_icc_aggregate;
 	}
 
-#ifdef CONFIG_INTERCONNECT_QCOM_DEBUG
-	qcom_icc_debug_register(provider);
-#endif
 	ret = icc_provider_register(provider);
 	if (ret)
 		goto err;
 
+#ifdef CONFIG_INTERCONNECT_QCOM_DEBUG
+	qcom_icc_debug_register(provider);
+#endif
 
 	mutex_lock(&probe_list_lock);
 	list_add_tail(&qp->probe_list, &qnoc_probe_list);
@@ -596,11 +599,13 @@ void qcom_icc_rpmh_sync_state(struct device *dev)
 		int i;
 
 		for (i = 0; i < qp->num_voters; i++)
-			qcom_icc_bcm_voter_clear_init(qp->voters[i]);
+			if (qp->voters[i])
+				qcom_icc_bcm_voter_clear_init(qp->voters[i]);
 
 		for (i = 0; i < qp->num_bcms; i++) {
 			bcm = qp->bcms[i];
-			if (!bcm->keepalive && !bcm->keepalive_early)
+			if (bcm->disabled || !qp->voters[bcm->voter_idx] ||
+			    (!bcm->keepalive && !bcm->keepalive_early))
 				continue;
 
 			bcm->keepalive_early = false;
