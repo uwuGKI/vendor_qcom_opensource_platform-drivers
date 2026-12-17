@@ -21,6 +21,13 @@
 #include <linux/ipc_logging.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/qcom_aoss.h>
+static inline void qmp_register_rx_cb(struct qmp *qmp, void *data,
+				      void (*cb)(void *, void *, u32))
+{
+	(void)qmp;
+	(void)data;
+	(void)cb;
+}
 #include <linux/suspend.h>
 
 #define QMP_MAGIC	0x4d41494c	/* MAIL */
