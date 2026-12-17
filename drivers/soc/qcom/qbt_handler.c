@@ -368,7 +368,7 @@ static void qbt_touch_work_func(struct work_struct *work)
 			if (config->intr2_enable) {
 				pr_debug("Setting INTR2 GPIO to %d\n", intr2_state);
 				if (gpio_is_valid(drvdata->intr2_gpio))
-					__gpio_set_value(drvdata->intr2_gpio, intr2_state);
+					gpio_set_value(drvdata->intr2_gpio, intr2_state);
 				else
 					pr_debug("INTR2 GPIO not available\n");
 			}
@@ -687,7 +687,7 @@ static long qbt_ioctl(
 		}
 		pr_debug("Setting INTR2 GPIO to %d\n", test.state);
 		if (gpio_is_valid(drvdata->intr2_gpio))
-			__gpio_set_value(drvdata->intr2_gpio, test.state);
+			gpio_set_value(drvdata->intr2_gpio, test.state);
 		else
 			pr_debug("INTR2 GPIO is not available\n");
 
@@ -1089,7 +1089,7 @@ static void qbt_gpio_work_func(struct work_struct *work)
 
 	drvdata = container_of(work, struct qbt_drvdata, fd_gpio.work);
 
-	state = (__gpio_get_value(drvdata->fd_gpio.gpio) ?
+	state = (gpio_get_value(drvdata->fd_gpio.gpio) ?
 			QBT_EVENT_FINGER_DOWN : QBT_EVENT_FINGER_UP)
 			^ drvdata->fd_gpio.active_low;
 
