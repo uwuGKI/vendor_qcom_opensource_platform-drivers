@@ -39,7 +39,7 @@
 #include <linux/jiffies.h>
 #include <linux/suspend.h>
 #if IS_ENABLED(CONFIG_QCOM_ADSP_SLEEPMON_RPROC_RESTART)
-#include <../../remoteproc/qcom_common.h>
+#include "qcom_common.h"
 #endif
 #include <uapi/misc/adsp_sleepmon.h>
 
