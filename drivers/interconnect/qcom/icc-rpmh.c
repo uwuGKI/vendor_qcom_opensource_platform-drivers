@@ -624,4 +624,5 @@ void qcom_icc_rpmh_sync_state(struct device *dev)
 }
 EXPORT_SYMBOL(qcom_icc_rpmh_sync_state);
 
+MODULE_DESCRIPTION("Qualcomm Kalama Interconnect driver");
 MODULE_LICENSE("GPL v2");
