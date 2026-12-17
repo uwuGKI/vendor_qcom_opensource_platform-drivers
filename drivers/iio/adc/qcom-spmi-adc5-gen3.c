@@ -1,3 +1,4 @@
+#include <thermal_zone_internal.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
@@ -753,8 +754,8 @@ work_unlock:
 	mutex_unlock(&adc->lock);
 }
 
-static int adc5_gen3_of_xlate(struct iio_dev *indio_dev,
-				const struct of_phandle_args *iiospec)
+static int adc5_gen3_fwnode_xlate(struct iio_dev *indio_dev,
+				const struct fwnode_reference_args *iiospec)
 {
 	struct adc5_chip *adc = iio_priv(indio_dev);
 	int i, v_channel;
@@ -812,7 +813,7 @@ static int adc5_gen3_read_raw(struct iio_dev *indio_dev,
 
 static const struct iio_info adc5_gen3_info = {
 	.read_raw = adc5_gen3_read_raw,
-	.of_xlate = adc5_gen3_of_xlate,
+	.fwnode_xlate = adc5_gen3_fwnode_xlate,
 };
 
 /* Used by thermal clients to read ADC channel temperature */
@@ -849,7 +850,7 @@ int adc_tm_gen3_get_temp(void *data, int *temp)
 	/* Save temperature data to minidump */
 	if (prop->chip->adc_md != NULL && prop->tzd)
 		thermal_minidump_update_data(prop->chip->adc_md,
-			prop->tzd->type, temp);
+			thermal_zone_device_type(prop->tzd), temp);
 
 	return ret;
 }
