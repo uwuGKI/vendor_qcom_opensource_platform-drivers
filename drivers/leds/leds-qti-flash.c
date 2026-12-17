@@ -1007,15 +1007,15 @@ static struct led_classdev *trigger_to_lcdev(struct led_trigger *trig)
 {
 	struct led_classdev *led_cdev;
 
-	read_lock(&trig->leddev_list_lock);
+	spin_lock(&trig->leddev_list_lock);
 	list_for_each_entry(led_cdev, &trig->led_cdevs, trig_list) {
 		if (!strcmp(led_cdev->default_trigger, trig->name)) {
-			read_unlock(&trig->leddev_list_lock);
+			spin_unlock(&trig->leddev_list_lock);
 			return led_cdev;
 		}
 	}
 
-	read_unlock(&trig->leddev_list_lock);
+	spin_unlock(&trig->leddev_list_lock);
 	return NULL;
 }
 
@@ -1287,9 +1287,8 @@ static int qti_flash_led_calc_max_avail_current(
 	rc = qti_battery_charger_get_prop("battery", BATTERY_RESISTANCE,
 						&rbatt_uohm);
 	if (rc < 0) {
-		pr_err("Failed to get battery resistance, rc=%d\n",
-				rc);
-		return rc;
+		*max_current_ma = MAX_FLASH_CURRENT_MA;
+		return 0;
 	}
 
 	if (!rbatt_uohm) {
