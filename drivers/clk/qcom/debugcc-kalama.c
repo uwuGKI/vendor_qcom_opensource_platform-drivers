@@ -19,6 +19,7 @@
 
 #include "clk-debug.h"
 #include "common.h"
+#include <linux/slab.h>
 
 static struct measure_clk_data debug_mux_priv = {
 	.ctl_reg = 0x62048,
@@ -910,72 +911,65 @@ static const struct of_device_id clk_debug_match_table[] = {
 	{ }
 };
 
+struct kalama_debug_data {
+	struct measure_clk_data measurement;
+	struct clk_debug_mux muxes[ARRAY_SIZE(mux_list)];
+	struct clk_dummy clocks[ARRAY_SIZE(debugcc_kalama_hws)];
+};
+
 static int clk_debug_kalama_probe(struct platform_device *pdev)
 {
-	struct clk *clk;
-	int ret = 0, i;
+	struct device *dev = &pdev->dev;
+	struct kalama_debug_data *data;
+	struct clk_debug_mux *mux;
+	struct clk_hw *root = NULL;
+	struct clk_dummy *dummy;
+	int ret, i;
 
-	BUILD_BUG_ON(ARRAY_SIZE(apss_cc_debug_mux_parent_names) !=
-		ARRAY_SIZE(apss_cc_debug_mux_sels));
-	BUILD_BUG_ON(ARRAY_SIZE(cam_cc_debug_mux_parent_names) !=
-		ARRAY_SIZE(cam_cc_debug_mux_sels));
-	BUILD_BUG_ON(ARRAY_SIZE(disp_cc_debug_mux_parent_names) !=
-		ARRAY_SIZE(disp_cc_debug_mux_sels));
+	BUILD_BUG_ON(ARRAY_SIZE(apss_cc_debug_mux_parent_names) != ARRAY_SIZE(apss_cc_debug_mux_sels));
+	BUILD_BUG_ON(ARRAY_SIZE(cam_cc_debug_mux_parent_names) != ARRAY_SIZE(cam_cc_debug_mux_sels));
+	BUILD_BUG_ON(ARRAY_SIZE(disp_cc_debug_mux_parent_names) != ARRAY_SIZE(disp_cc_debug_mux_sels));
 	BUILD_BUG_ON(ARRAY_SIZE(gcc_debug_mux_parent_names) != ARRAY_SIZE(gcc_debug_mux_sels));
-	BUILD_BUG_ON(ARRAY_SIZE(gpu_cc_debug_mux_parent_names) !=
-		ARRAY_SIZE(gpu_cc_debug_mux_sels));
-	BUILD_BUG_ON(ARRAY_SIZE(video_cc_debug_mux_parent_names) !=
-		ARRAY_SIZE(video_cc_debug_mux_sels));
-
-	clk = devm_clk_get(&pdev->dev, "xo_clk_src");
-	if (IS_ERR(clk)) {
-		if (PTR_ERR(clk) != -EPROBE_DEFER)
-			dev_err(&pdev->dev, "Unable to get xo clock\n");
-		return PTR_ERR(clk);
-	}
-
-	debug_mux_priv.cxo = clk;
-
-	for (i = 0; i < ARRAY_SIZE(mux_list); i++) {
-		if (IS_ERR_OR_NULL(mux_list[i].mux->regmap)) {
-			ret = map_debug_bases(pdev,
-					      mux_list[i].regmap_name, mux_list[i].mux);
-			if (ret == -EBADR)
-				continue;
-			else if (ret)
-				return ret;
-		}
-	}
-
+	BUILD_BUG_ON(ARRAY_SIZE(gpu_cc_debug_mux_parent_names) != ARRAY_SIZE(gpu_cc_debug_mux_sels));
+	BUILD_BUG_ON(ARRAY_SIZE(video_cc_debug_mux_parent_names) != ARRAY_SIZE(video_cc_debug_mux_sels));
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	data->measurement = debug_mux_priv;
+	data->measurement.cxo = devm_clk_get(dev, "xo_clk_src");
+	if (IS_ERR(data->measurement.cxo))
+		return PTR_ERR(data->measurement.cxo);
 	for (i = 0; i < ARRAY_SIZE(debugcc_kalama_hws); i++) {
-		clk = devm_clk_register(&pdev->dev, debugcc_kalama_hws[i]);
-		if (IS_ERR(clk)) {
-			dev_err(&pdev->dev, "Unable to register %s, err:(%d)\n",
-				clk_hw_get_name(debugcc_kalama_hws[i]),
-				PTR_ERR(clk));
-			return PTR_ERR(clk);
-		}
-	}
-
-	for (i = 0; i < ARRAY_SIZE(mux_list); i++) {
-		ret = devm_clk_register_debug_mux(&pdev->dev, mux_list[i].mux);
-		if (ret) {
-			dev_err(&pdev->dev, "Unable to register mux clk %s, err:(%d)\n",
-				qcom_clk_hw_get_name(&mux_list[i].mux->hw),
-				ret);
+		dummy = &data->clocks[i];
+		*dummy = *container_of(debugcc_kalama_hws[i], struct clk_dummy, hw);
+		ret = devm_clk_hw_register(dev, &dummy->hw);
+		if (ret)
 			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(mux_list); i++) {
+		mux = &data->muxes[i];
+		*mux = *mux_list[i].mux;
+		mux->priv = &data->measurement;
+		if (mux->mux_sels) {
+			mux->mux_sels = devm_kmemdup(dev, mux->mux_sels,
+						   mux->num_mux_sels * sizeof(int), GFP_KERNEL);
+			if (!mux->mux_sels)
+				return -ENOMEM;
 		}
+		ret = map_debug_bases(pdev, mux_list[i].regmap_name, mux);
+		if (ret == -EBADR)
+			continue;
+		if (ret)
+			return ret;
+		ret = devm_clk_register_debug_mux(dev, mux);
+		if (ret)
+			return ret;
+		if (mux_list[i].mux == &gcc_debug_mux)
+			root = &mux->hw;
 	}
-
-	ret = clk_debug_measure_register(&gcc_debug_mux.hw);
-	if (ret) {
-		dev_err(&pdev->dev, "Could not register Measure clocks\n");
-		return ret;
-	}
-
-	dev_info(&pdev->dev, "Registered debug measure clocks\n");
-
-	return ret;
+	if (!root)
+		return -ENODEV;
+	return clk_debug_measure_register(root);
 }
 
 static struct platform_driver clk_debug_driver = {
@@ -986,11 +980,8 @@ static struct platform_driver clk_debug_driver = {
 	},
 };
 
-static int __init clk_debug_kalama_init(void)
-{
-	return platform_driver_register(&clk_debug_driver);
-}
-fs_initcall(clk_debug_kalama_init);
+module_platform_driver(clk_debug_driver);
 
+MODULE_DEVICE_TABLE(of, clk_debug_match_table);
 MODULE_DESCRIPTION("QTI DEBUG CC KALAMA Driver");
 MODULE_LICENSE("GPL v2");
