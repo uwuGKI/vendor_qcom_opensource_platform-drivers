@@ -1541,9 +1541,9 @@ static int rpmh_probe_channel_tcs_config(struct device_node *np,
 	return 0;
 }
 
-static int rpmh_probe_tcs_config(struct rsc_drv *drv)
+static int rpmh_probe_tcs_config(struct rsc_drv *drv, struct device_node *np)
 {
-	struct device_node *cn, *np = drv->dev->of_node;
+	struct device_node *cn;
 	int ch = 0, ret;
 	u32 offset, config;
 	u32 max_tcs, ncpt;
@@ -1567,9 +1567,14 @@ static int rpmh_probe_tcs_config(struct rsc_drv *drv)
 			continue;
 
 		ret = rpmh_probe_channel_tcs_config(cn, drv, max_tcs, ncpt, ch);
-		if (ret)
+		if (ret) {
+			dev_err(&drv->pdev->dev,
+				"DRV %u channel %d: TCS configuration failed (%d), max_tcs=%u ncpt=%u\n",
+				drv->id, ch, ret, max_tcs, ncpt);
+			of_node_put(cn);
 			return ret;
 		ch++;
+		}
 	}
 	drv->num_channels = ch;
 
@@ -1671,20 +1676,8 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 		if (IS_ERR(drv[i].base))
 			return PTR_ERR(drv[i].base);
 
-		drv_dev = kzalloc(sizeof(*drv_dev), GFP_KERNEL);
-		if (!drv_dev)
-			return -ENOMEM;
-
 		drv[i].id = i;
 		drv[i].pdev = pdev;
-		drv[i].dev = drv_dev;
-		drv_dev->parent = &pdev->dev;
-		drv_dev->of_node = np;
-		dev_set_name(drv_dev, "%s:%pOFn%d", dev_name(drv_dev->parent), np, i);
-		ret = device_register(drv_dev);
-		if (ret)
-			return ret;
-
 		rsc_id = readl_relaxed(drv[i].base + RSC_DRV_ID);
 		major_ver = rsc_id & (MAJOR_VER_MASK << MAJOR_VER_SHIFT);
 		major_ver >>= MAJOR_VER_SHIFT;
@@ -1696,7 +1689,22 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 		else
 			drv[i].regs = rpmh_rsc_reg_offsets_ver_2_7;
 
-		ret = rpmh_probe_tcs_config(&drv[i]);
+		/* Do not publish a child for a DRV that failed its register checks. */
+		ret = rpmh_probe_tcs_config(&drv[i], np);
+		if (ret) {
+			of_node_put(np);
+			return ret;
+		}
+
+		drv_dev = kzalloc(sizeof(*drv_dev), GFP_KERNEL);
+		if (!drv_dev)
+			return -ENOMEM;
+
+		drv[i].dev = drv_dev;
+		drv_dev->parent = &pdev->dev;
+		drv_dev->of_node = np;
+		dev_set_name(drv_dev, "%s:%pOFn%d", dev_name(drv_dev->parent), np, i);
+		ret = device_register(drv_dev);
 		if (ret)
 			return ret;
 
