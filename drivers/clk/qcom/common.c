@@ -226,7 +226,7 @@ static void qcom_cc_drop_protected(struct device *dev, struct qcom_cc *cc)
 	const __be32 *p;
 	u32 i;
 
-	of_property_for_each_u32(np, "protected-clocks", prop, p, i) {
+	of_property_for_each_u32(np, "protected-clocks", i) {
 		if (i >= cc->num_rclks)
 			continue;
 
@@ -245,7 +245,7 @@ static void qcom_cc_set_critical(struct device *dev, struct qcom_cc *cc)
 	u32 i;
 	int cnt;
 
-	of_property_for_each_u32(dev->of_node, "qcom,critical-clocks", prop, p, i) {
+	of_property_for_each_u32(dev->of_node, "qcom,critical-clocks", i) {
 		if (i >= cc->num_rclks)
 			continue;
 
@@ -253,7 +253,7 @@ static void qcom_cc_set_critical(struct device *dev, struct qcom_cc *cc)
 			cc->rclks[i]->flags |= QCOM_CLK_IS_CRITICAL;
 	}
 
-	of_property_for_each_u32(dev->of_node, "qcom,critical-devices", prop, p, i) {
+	of_property_for_each_u32(dev->of_node, "qcom,critical-devices", i) {
 		for (np = of_find_node_by_phandle(i); np; np = of_get_parent(np)) {
 			if (!of_property_read_bool(np, "clocks")) {
 				of_node_put(np);
