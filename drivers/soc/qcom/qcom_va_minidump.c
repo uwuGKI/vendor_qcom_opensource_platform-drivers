@@ -1,3 +1,5 @@
+#include <linux/platform_device.h>
+#include <linux/vmalloc.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
@@ -792,7 +794,7 @@ static int qcom_va_md_driver_probe(struct platform_device *pdev)
 	for (i = 0; i < count; i++)
 		pages[i] = nth_page(page, i);
 
-	vaddr = vmap(pages, count, VM_DMA_COHERENT, pgprot_dmacoherent(PAGE_KERNEL));
+	vaddr = vmap(pages, count, VM_MAP, pgprot_dmacoherent(PAGE_KERNEL));
 	kfree(pages);
 
 	va_md_data.mem_phys_addr = dma_to_phys(&pdev->dev, dma_handle);

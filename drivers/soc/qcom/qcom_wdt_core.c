@@ -755,7 +755,7 @@ static int qcom_wdt_cpu_pm_notify(struct notifier_block *this,
  *  will be cleaned up and the watchdog device will be removed from memory.
  *
  */
-int qcom_wdt_remove(struct platform_device *pdev)
+void qcom_wdt_remove(struct platform_device *pdev)
 {
 	struct msm_watchdog_data *wdog_dd = platform_get_drvdata(pdev);
 
@@ -779,7 +779,6 @@ int qcom_wdt_remove(struct platform_device *pdev)
 	wdog_dd->user_pet_complete = true;
 	kthread_stop(wdog_dd->watchdog_task);
 	flush_work(&wdog_dd->irq_counts_work);
-	return 0;
 }
 EXPORT_SYMBOL(qcom_wdt_remove);
 
