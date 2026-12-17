@@ -10352,7 +10352,11 @@ int msm_pcie_deregister_event(struct msm_pcie_register_event *reg)
 EXPORT_SYMBOL(msm_pcie_deregister_event);
 
 #ifdef CONFIG_I2C
+#if IS_MODULE(CONFIG_I2C_QCOM_GENI)
+MODULE_SOFTDEP("pre: i2c_qcom_geni");
+#elif !IS_ENABLED(CONFIG_I2C_QCOM_GENI)
 MODULE_SOFTDEP("pre: i2c_msm_geni");
+#endif
 #endif
 
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. PCIe RC driver");
