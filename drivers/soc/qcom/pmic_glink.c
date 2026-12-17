@@ -22,7 +22,7 @@
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
-#include <trace/events/rproc_qcom.h>
+#define trace_rproc_qcom_event(...) do {} while (0)
 
 #define NUM_LOG_PAGES		10
 
