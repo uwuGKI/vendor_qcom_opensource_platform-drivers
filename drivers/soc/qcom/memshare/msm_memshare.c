@@ -1,3 +1,8 @@
+#include <linux/of_platform.h>
+struct qcom_glink_mem_entry;
+static inline struct qcom_glink_mem_entry *qcom_glink_mem_entry_init(struct device *d, void *v, dma_addr_t dma, size_t l, u32 da)
+{ (void)d; (void)v; (void)dma; (void)l; (void)da; return NULL; }
+static inline void qcom_glink_mem_entry_free(struct qcom_glink_mem_entry *m) { (void)m; }
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
  * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.

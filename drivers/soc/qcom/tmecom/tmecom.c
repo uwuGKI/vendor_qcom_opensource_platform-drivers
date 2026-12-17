@@ -13,6 +13,8 @@
 #include <linux/debugfs.h>
 #include <linux/platform_device.h>
 #include <linux/mailbox/qmp.h>
+#include <linux/delay.h>
+#include <soc/qcom/ice.h>
 #include <linux/uaccess.h>
 #include <linux/mailbox_controller.h>
 
@@ -229,6 +231,25 @@ tmecom_receive_end:
 	wake_up_interruptible(&tdev->waitq);
 }
 
+#include <linux/tme_hwkm_master.h>
+static int aston_tme_tpkey_broadcast_cb(void)
+{
+	struct tme_ext_err_info errinfo = {0};
+	int status, retries = 0;
+
+	status = tme_hwkm_master_broadcast_transportkey(&errinfo);
+	while ((status == -ENODEV || status == -EAGAIN) && retries < 200) {
+		usleep_range(5000, 8000);
+		status = tme_hwkm_master_broadcast_transportkey(&errinfo);
+		retries++;
+	}
+	if (status)
+		pr_err("tmecom: broadcast_transportkey err=%d tme=%u seq=%u kp0=%u kp1=%u\n",
+		       status, errinfo.tme_err_status, errinfo.seq_err_status,
+		       errinfo.seq_kp_err_status0, errinfo.seq_kp_err_status1);
+	return status;
+}
+
 static int tmecom_probe(struct platform_device *pdev)
 {
 	struct tmecom *tdev;
@@ -283,6 +304,7 @@ static int tmecom_probe(struct platform_device *pdev)
 	tmedev = tdev;
 
 	dev_info(&pdev->dev, "tmecom probe success\n");
+	qcom_ice_register_tpkey_cb(aston_tme_tpkey_broadcast_cb);
 	return 0;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 err:
@@ -295,6 +317,7 @@ static void tmecom_remove(struct platform_device *pdev)
 {
 	struct tmecom *tdev = platform_get_drvdata(pdev);
 
+	qcom_ice_register_tpkey_cb(NULL);
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	debugfs_remove(debugfs_file);
 #endif /* CONFIG_DEBUG_FS */

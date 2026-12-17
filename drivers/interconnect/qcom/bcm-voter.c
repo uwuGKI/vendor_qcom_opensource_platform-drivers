@@ -491,7 +491,6 @@ static void qcom_icc_bcm_voter_remove(struct platform_device *pdev)
 		}
 	}
 	mutex_unlock(&bcm_voter_lock);
-
 }
 
 static const struct of_device_id bcm_voter_of_match[] = {

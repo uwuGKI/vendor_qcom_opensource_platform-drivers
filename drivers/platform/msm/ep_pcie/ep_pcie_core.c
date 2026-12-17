@@ -1,3 +1,4 @@
+#include <linux/pinctrl/consumer.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
@@ -4679,7 +4680,7 @@ res_failure:
 	return ret;
 }
 
-static int __exit ep_pcie_remove(struct platform_device *pdev)
+static void ep_pcie_remove(struct platform_device *pdev)
 {
 
 	unregister_reboot_notifier(&ep_pcie_core_reboot_notifier);
@@ -4695,7 +4696,7 @@ static int __exit ep_pcie_remove(struct platform_device *pdev)
 	ep_pcie_release_resources(&ep_pcie_dev);
 	ep_pcie_deregister_drv(&hw_drv);
 
-	return 0;
+	return;
 }
 
 static const struct of_device_id ep_pcie_match[] = {

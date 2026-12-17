@@ -13,6 +13,7 @@
 #include <linux/pm.h>
 #include <linux/of_address.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/slab.h>
 
 struct qcom_reboot_reason {
 	struct device *dev;
@@ -76,6 +77,8 @@ static int qcom_reboot_reason_reboot(struct notifier_block *this,
 			nvmem_cell_write(reboot->nvmem_cell,
 					 &reason->pon_reason,
 					 sizeof(reason->pon_reason));
+			pr_info("qcom-reboot-reason: reboot cmd=\"%s\" -> pon_reason=0x%02x\n",
+				cmd, reason->pon_reason);
 			break;
 		}
 	}
@@ -98,6 +101,18 @@ static int qcom_reboot_reason_probe(struct platform_device *pdev)
 	if (IS_ERR(reboot->nvmem_cell))
 		return PTR_ERR(reboot->nvmem_cell);
 
+	{
+		size_t len = 0;
+		u8 *val = nvmem_cell_read(reboot->nvmem_cell, &len);
+
+		if (!IS_ERR(val)) {
+			if (len >= 1)
+				pr_info("qcom-reboot-reason: persisted restart_reason=0x%02x at probe\n",
+					val[0]);
+			kfree(val);
+		}
+	}
+
 	reboot->reboot_nb.notifier_call = qcom_reboot_reason_reboot;
 	reboot->reboot_nb.priority = 255;
 	register_reboot_notifier(&reboot->reboot_nb);
@@ -112,7 +127,6 @@ static void qcom_reboot_reason_remove(struct platform_device *pdev)
 	struct qcom_reboot_reason *reboot = platform_get_drvdata(pdev);
 
 	unregister_reboot_notifier(&reboot->reboot_nb);
-
 }
 
 static const struct of_device_id of_qcom_reboot_reason_match[] = {
