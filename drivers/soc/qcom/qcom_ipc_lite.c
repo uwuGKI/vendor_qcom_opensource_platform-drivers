@@ -4,96 +4,119 @@
  * Copyright (c) 2022, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/rpmsg.h>
-#include <dt-bindings/soc/qcom,ipcc.h>
+#include <linux/spinlock.h>
+#include <linux/unaligned.h>
+#include <dt-bindings/mailbox/qcom-ipcc.h>
 
 #include "qcom_ipc_lite.h"
 
 #define IPCLITE_GLINK_GUID      "ipcliteglink-apps-dsp"
-#define IPCC_CLIENT_CDSP        6
-
-static struct ipc_lite_channel channel_info;
-static struct ipc_lite_client ipc_client;
+static struct rpmsg_device *ipc_rpdev;
+static DEFINE_MUTEX(ipc_channel_lock);
+static DEFINE_SPINLOCK(ipc_client_lock);
+static IPCC_Client ipc_callback;
+static void *ipc_priv;
 
 int ipc_lite_register_client(IPCC_Client cb_func_ptr, void *priv)
 {
-	int err = 0;
+	unsigned long flags;
+	int ret = 0;
 
 	if (!cb_func_ptr)
 		return -EINVAL;
 
-	ipc_client.callback = cb_func_ptr;
-	ipc_client.priv_data = priv;
-	pr_info("client callback registered with ipc_lite\n");
-	return err;
+	spin_lock_irqsave(&ipc_client_lock, flags);
+	if (ipc_callback) {
+		ret = -EBUSY;
+	} else {
+		ipc_callback = cb_func_ptr;
+		ipc_priv = priv;
+	}
+	spin_unlock_irqrestore(&ipc_client_lock, flags);
+
+	return ret;
 }
 EXPORT_SYMBOL(ipc_lite_register_client);
 
+void ipc_lite_unregister_client(IPCC_Client cb_func_ptr, void *priv)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ipc_client_lock, flags);
+	if (ipc_callback == cb_func_ptr && ipc_priv == priv) {
+		ipc_callback = NULL;
+		ipc_priv = NULL;
+	}
+	spin_unlock_irqrestore(&ipc_client_lock, flags);
+}
+EXPORT_SYMBOL(ipc_lite_unregister_client);
+
 int ipc_lite_msg_send(int32_t client_id, uint64_t data, int allow_wait)
 {
-	int err = 0;
+	__le64 payload = cpu_to_le64(data);
+	int ret;
 
-	VERIFY(err, !IS_ERR_OR_NULL(channel_info.rpdev));
-	if (err) {
-		err = -ENODEV;
-		goto bail;
-	}
-
-	if (allow_wait)
-		err = rpmsg_send(channel_info.rpdev->ept,
-				(void *)&data, sizeof(data));
+	/* RPMsg tears down the endpoint after the remove callback returns. */
+	mutex_lock(&ipc_channel_lock);
+	if (!ipc_rpdev)
+		ret = -ENODEV;
+	else if (allow_wait)
+		ret = rpmsg_send(ipc_rpdev->ept, &payload, sizeof(payload));
 	else
-		err = rpmsg_trysend(channel_info.rpdev->ept,
-				(void *)&data, sizeof(data));
-bail:
-	return err;
+		ret = rpmsg_trysend(ipc_rpdev->ept, &payload, sizeof(payload));
+	mutex_unlock(&ipc_channel_lock);
+
+	return ret;
 }
 EXPORT_SYMBOL(ipc_lite_msg_send);
 
 static int ipc_lite_rpmsg_callback(struct rpmsg_device *rpdev,
 	void *data, int len, void *priv, u32 addr)
 {
-	int err = 0;
+	unsigned long flags;
+	int ret = 0;
 
-	if (ipc_client.callback)
-		err = ipc_client.callback(IPCC_CLIENT_CDSP,
-				*((uint64_t *)data), ipc_client.priv_data);
+	if (len != sizeof(u64))
+		return -EINVAL;
 
-	return err;
+	spin_lock_irqsave(&ipc_client_lock, flags);
+	if (ipc_callback && rpdev == READ_ONCE(ipc_rpdev))
+		ret = ipc_callback(IPCC_CLIENT_CDSP, get_unaligned_le64(data),
+				   ipc_priv);
+	spin_unlock_irqrestore(&ipc_client_lock, flags);
+
+	return ret;
 }
 
 static int ipc_lite_rpmsg_probe(struct rpmsg_device *rpdev)
 {
-	int err = 0;
+	int ret = 0;
 
-	VERIFY(err, !IS_ERR_OR_NULL(rpdev));
-	if (err)
-		return -ENODEV;
+	mutex_lock(&ipc_channel_lock);
+	if (ipc_rpdev)
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(ipc_rpdev, rpdev);
+	mutex_unlock(&ipc_channel_lock);
 
-	channel_info.rpdev = rpdev;
-	dev_info(&rpdev->dev, "rpmsg_probe for ipc_lite done\n");
-
-	return err;
+	return ret;
 }
 
 static void ipc_lite_rpmsg_remove(struct rpmsg_device *rpdev)
 {
-	int err = 0;
-
-	VERIFY(err, !IS_ERR_OR_NULL(rpdev));
-	if (err) {
-		err = -ENODEV;
-		return;
-	}
-	channel_info.rpdev = NULL;
+	mutex_lock(&ipc_channel_lock);
+	WRITE_ONCE(ipc_rpdev, NULL);
+	mutex_unlock(&ipc_channel_lock);
 }
 
 static const struct rpmsg_device_id ipc_lite_rpmsg_id_table[] = {
 	{ IPCLITE_GLINK_GUID },
 	{ },
 };
+MODULE_DEVICE_TABLE(rpmsg, ipc_lite_rpmsg_id_table);
 
 static struct rpmsg_driver ipc_lite_rpmsg_client = {
 	.id_table = ipc_lite_rpmsg_id_table,
@@ -107,4 +130,5 @@ static struct rpmsg_driver ipc_lite_rpmsg_client = {
 
 module_rpmsg_driver(ipc_lite_rpmsg_client);
 
+MODULE_DESCRIPTION("Qualcomm CDSP IPC Lite RPMsg transport");
 MODULE_LICENSE("GPL v2");
