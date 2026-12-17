@@ -414,13 +414,13 @@ static void android_vh_allow_domain_state(void *unused,
 }
 #endif
 
-static int lpm_cluster_gov_remove(struct platform_device *pdev)
+static void lpm_cluster_gov_remove(struct platform_device *pdev)
 {
 	struct generic_pm_domain *genpd = pd_to_genpd(pdev->dev.pm_domain);
 	struct lpm_cluster *cluster_gov = to_cluster(genpd);
 
 	if (!cluster_gov)
-		return -ENODEV;
+		return;
 
 	pm_runtime_disable(&pdev->dev);
 	cluster_gov->genpd->flags &= ~GENPD_FLAG_MIN_RESIDENCY;
@@ -428,7 +428,6 @@ static int lpm_cluster_gov_remove(struct platform_device *pdev)
 	dev_pm_genpd_remove_notifier(cluster_gov->dev);
 	list_del(&cluster_gov->list);
 
-	return 0;
 }
 
 static int lpm_cluster_gov_probe(struct platform_device *pdev)

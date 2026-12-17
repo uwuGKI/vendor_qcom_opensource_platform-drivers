@@ -439,7 +439,7 @@ static int qcom_ddump_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qcom_ddump_remove(struct platform_device *pdev)
+static void qcom_ddump_remove(struct platform_device *pdev)
 {
 	int ret;
 	struct qcom_dmesg_dumper *qdd = platform_get_drvdata(pdev);
@@ -460,10 +460,9 @@ static int qcom_ddump_remove(struct platform_device *pdev)
 	} else {
 		ret = kmsg_dump_unregister(&qdd->dump);
 		if (ret)
-			return ret;
+			return;
 	}
 
-	return 0;
 }
 
 #if IS_ENABLED(CONFIG_PM_SLEEP) && IS_ENABLED(CONFIG_ARCH_QTI_VM) && \

@@ -1309,7 +1309,7 @@ static int mdm_probe(struct platform_device *pdev)
 	return ret;
 }
 
-static int mdm_remove(struct platform_device *pdev)
+static void mdm_remove(struct platform_device *pdev)
 {
 	struct mdm_ctrl *mdm = platform_get_drvdata(pdev);
 
@@ -1318,7 +1318,7 @@ static int mdm_remove(struct platform_device *pdev)
 
 	esoc_clink_unregister(mdm->esoc);
 
-	return 0;
+	return;
 }
 
 static struct platform_driver mdm_driver = {

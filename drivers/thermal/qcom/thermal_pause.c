@@ -460,7 +460,7 @@ static int thermal_pause_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int thermal_pause_remove(struct platform_device *pdev)
+static void thermal_pause_remove(struct platform_device *pdev)
 {
 	struct thermal_pause_cdev *thermal_pause_cdev = NULL, *next = NULL;
 	int ret = 0;
@@ -494,7 +494,6 @@ static int thermal_pause_remove(struct platform_device *pdev)
 	/* if the resume failed, thermal still controls the CPUs.
 	 * ensure that the error is passed to the caller.
 	 */
-	return ret;
 }
 
 static const struct of_device_id thermal_pause_match[] = {

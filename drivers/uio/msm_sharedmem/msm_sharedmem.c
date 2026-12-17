@@ -246,13 +246,13 @@ out:
 	return ret;
 }
 
-static int msm_sharedmem_remove(struct platform_device *pdev)
+static void msm_sharedmem_remove(struct platform_device *pdev)
 {
 	struct uio_info *info = dev_get_drvdata(&pdev->dev);
 
 	uio_unregister_device(info);
 
-	return 0;
+	return;
 }
 
 static const struct of_device_id msm_sharedmem_of_match[] = {

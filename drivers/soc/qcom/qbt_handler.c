@@ -1431,7 +1431,7 @@ end:
 	return rc;
 }
 
-static int qbt_remove(struct platform_device *pdev)
+static void qbt_remove(struct platform_device *pdev)
 {
 	struct qbt_drvdata *drvdata = platform_get_drvdata(pdev);
 
@@ -1451,7 +1451,7 @@ static int qbt_remove(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, 0);
 	input_unregister_handler(&qbt_touch_handler);
 
-	return 0;
+	return;
 }
 
 static int qbt_suspend(struct platform_device *pdev, pm_message_t state)

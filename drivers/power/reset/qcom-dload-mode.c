@@ -364,7 +364,7 @@ static int qcom_dload_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qcom_dload_remove(struct platform_device *pdev)
+static void qcom_dload_remove(struct platform_device *pdev)
 {
 	struct qcom_dload *poweroff = platform_get_drvdata(pdev);
 
@@ -375,7 +375,6 @@ static int qcom_dload_remove(struct platform_device *pdev)
 	if (poweroff->dload_dest_addr)
 		iounmap(poweroff->dload_dest_addr);
 
-	return 0;
 }
 
 static const struct of_device_id of_qcom_dload_match[] = {

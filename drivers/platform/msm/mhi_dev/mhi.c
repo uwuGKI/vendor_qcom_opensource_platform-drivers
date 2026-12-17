@@ -5345,11 +5345,11 @@ static int mhi_dev_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int mhi_dev_remove(struct platform_device *pdev)
+static void mhi_dev_remove(struct platform_device *pdev)
 {
 	platform_set_drvdata(pdev, NULL);
 
-	return 0;
+	return;
 }
 
 static const struct of_device_id mhi_dev_match_table[] = {

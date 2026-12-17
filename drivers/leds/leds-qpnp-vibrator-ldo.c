@@ -395,7 +395,7 @@ fail:
 	return ret;
 }
 
-static int qpnp_vibrator_ldo_remove(struct platform_device *pdev)
+static void qpnp_vibrator_ldo_remove(struct platform_device *pdev)
 {
 	struct vib_ldo_chip *chip = dev_get_drvdata(&pdev->dev);
 
@@ -406,7 +406,7 @@ static int qpnp_vibrator_ldo_remove(struct platform_device *pdev)
 	mutex_destroy(&chip->lock);
 	dev_set_drvdata(&pdev->dev, NULL);
 
-	return 0;
+	return;
 }
 
 static const struct of_device_id vibrator_ldo_match_table[] = {
