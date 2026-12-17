@@ -92,7 +92,7 @@ struct qcom_sysmon *qcom_add_sysmon_subdev(struct rproc *rproc,
 void qcom_remove_sysmon_subdev(struct qcom_sysmon *sysmon);
 bool qcom_sysmon_shutdown_acked(struct qcom_sysmon *sysmon);
 uint32_t qcom_sysmon_get_txn_id(struct qcom_sysmon *sysmon);
-int qcom_sysmon_get_reason(struct qcom_sysmon *sysmon, char *buf, size_t len);
+static inline int qcom_sysmon_get_reason(struct qcom_sysmon *sysmon, char *buf, size_t len) { (void)sysmon; if (buf && len) buf[0] = '\0'; return 0; }
 #if IS_ENABLED(CONFIG_QCOM_DS_SKIP_Q6_STOP)
 void qcom_sysmon_set_ops_stop(struct qcom_sysmon *sysmon, bool suspend);
 #endif
