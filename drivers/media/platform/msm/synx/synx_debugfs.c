@@ -21,7 +21,7 @@ static const char delim[] = ",";
 int columns = NAME_COLUMN | ID_COLUMN |
 	BOUND_COLUMN | STATE_COLUMN | ERROR_CODES;
 
-void populate_bound_rows(
+static void populate_bound_rows(
 	struct synx_coredata *row,
 	char *cur,
 	char *end)
@@ -196,21 +196,19 @@ static const struct file_operations synx_table_fops = {
 
 struct dentry *synx_init_debugfs_dir(struct synx_device *dev)
 {
-	struct dentry *dir = NULL;
+	struct dentry *dir, *file;
 
 	dir = debugfs_create_dir("synx_debug", NULL);
+	if (IS_ERR(dir))
+		return NULL;
 
-	if (!dir) {
-		pr_debug("Failed to create debugfs for synx\n");
+	file = debugfs_create_file("synx_table", 0644, dir, dev,
+				   &synx_table_fops);
+	if (IS_ERR(file)) {
+		debugfs_remove_recursive(dir);
 		return NULL;
 	}
-	if (!debugfs_create_file("synx_table",
-		0644, dir, dev, &synx_table_fops)) {
-		pr_debug("Failed to create debugfs file for synx\n");
-		return NULL;
-	}
-	mutex_init(&dev->error_lock);
-	INIT_LIST_HEAD(&dev->error_list);
+
 	return dir;
 }
 
