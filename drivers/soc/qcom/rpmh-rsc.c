@@ -7,6 +7,7 @@
 #define pr_fmt(fmt) "%s " fmt, KBUILD_MODNAME
 
 #include <linux/atomic.h>
+#include <linux/clk.h>
 #include <linux/cpu_pm.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -1573,8 +1574,8 @@ static int rpmh_probe_tcs_config(struct rsc_drv *drv, struct device_node *np)
 				drv->id, ch, ret, max_tcs, ncpt);
 			of_node_put(cn);
 			return ret;
-		ch++;
 		}
+		ch++;
 	}
 	drv->num_channels = ch;
 
@@ -1612,7 +1613,7 @@ static int rpmh_rsc_pd_attach(struct rsc_drv *drv)
 	return dev_pm_genpd_add_notifier(&drv->pdev->dev, &drv->genpd_nb);
 }
 
-static int rpmh_rsc_probe(struct platform_device *pdev)
+static int rpmh_rsc_init(struct platform_device *pdev)
 {
 	struct device_node *np, *dn = pdev->dev.of_node;
 	struct rsc_drv *drv;
@@ -1793,6 +1794,35 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	dev_set_drvdata(&pdev->dev, rsc_top);
 
 	return devm_of_platform_populate(&pdev->dev);
+}
+
+static int rpmh_rsc_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct clk *ahb;
+	int ret;
+
+	/*
+	 * Kalama's camera HW channels need CAM_CC_DRV_AHB_CLK for the
+	 * initial register reads. The clock provider can load after RPMh.
+	 * Defer before creating any DRV devices, and keep the vote local
+	 * to probe. The APPS and display controllers use their usual path.
+	 */
+	if (!of_property_read_bool(dev->of_node, "qcom,hw-channel") ||
+	    !of_property_present(dev->of_node, "clocks"))
+		return rpmh_rsc_init(pdev);
+
+	ahb = devm_clk_get(dev, NULL);
+	if (IS_ERR(ahb))
+		return dev_err_probe(dev, PTR_ERR(ahb), "DRV AHB clock unavailable\n");
+
+	ret = clk_prepare_enable(ahb);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot enable DRV AHB clock\n");
+
+	ret = rpmh_rsc_init(pdev);
+	clk_disable_unprepare(ahb);
+	return ret;
 }
 
 static const struct dev_pm_ops rpmh_rsc_dev_pm_ops = {
