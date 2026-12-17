@@ -411,7 +411,7 @@ static int bcl_get_vbat_trip(struct thermal_zone_device *tzd,
 	int ret = 0;
 	unsigned int val = 0;
 	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)tzd->devdata;
+		(struct bcl_peripheral_data *)thermal_zone_device_priv(tzd);
 	int16_t addr;
 
 	*trip = 0;
@@ -455,7 +455,7 @@ static int bcl_read_vbat_tz(struct thermal_zone_device *tzd, int *adc_value)
 	int ret = 0;
 	unsigned int val = 0;
 	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)tzd->devdata;
+		(struct bcl_peripheral_data *)thermal_zone_device_priv(tzd);
 
 	*adc_value = val;
 	ret = bcl_read_register(bat_data->dev, BCL_VBAT_READ, &val);
@@ -485,15 +485,11 @@ static int bcl_read_vbat_type(struct thermal_zone_device *tzd, int trip,
 
 static struct thermal_zone_device_ops vbat_tzd_ops = {
 	.get_temp = bcl_read_vbat_tz,
-	.get_trip_temp = bcl_get_vbat_trip,
-	.get_trip_type = bcl_read_vbat_type,
 };
 
 static struct thermal_zone_params vbat_tzp = {
 	.governor_name = "step_wise",
 	.no_hwmon = true,
-	.num_tbps = 0,
-	.tbp = NULL,
 	.sustainable_power = 0,
 	.k_po = 0,
 	.k_pu = 0,
@@ -852,8 +848,25 @@ static void bcl_vbat_init(struct platform_device *pdev,
 		if (ret || !val)
 			return;
 	}
-	vbat->tz_dev = thermal_zone_device_register("vbat", 3, 0, vbat,
-			&vbat_tzd_ops, &vbat_tzp, 0, 0);
+	{
+		struct thermal_trip __vbat_trips[3] = {
+			{ .type = THERMAL_TRIP_PASSIVE },
+			{ .type = THERMAL_TRIP_PASSIVE },
+			{ .type = THERMAL_TRIP_PASSIVE },
+		};
+		int __ti;
+		for (__ti = 0; __ti < 3; __ti++) {
+			unsigned int __rval = 0;
+			int __tr = 0;
+			int16_t __addr = (__ti == 0) ? BCL_VBAT_ADC_LOW : ((__ti == 1) ? BCL_VBAT_COMP_LOW : BCL_VBAT_COMP_TLOW);
+			if (!bcl_read_register(bcl_perph, __addr, &__rval)) {
+				if (__addr == BCL_VBAT_ADC_LOW) { __tr = __rval; convert_adc_to_vbat_thresh_val(bcl_perph, &__tr); }
+				else { __tr = BCL_VBAT_THRESH_BASE + __rval * 25; if (__tr > BCL_VBAT_MAX_MV) __tr = BCL_VBAT_MAX_MV; }
+			}
+			__vbat_trips[__ti].temperature = __tr;
+		}
+		vbat->tz_dev = thermal_zone_device_register_with_trips("vbat", __vbat_trips, 3, vbat, &vbat_tzd_ops, &vbat_tzp, 0, 0);
+	}
 	if (IS_ERR(vbat->tz_dev)) {
 		pr_debug("vbat[%s] register failed. err:%ld\n",
 				bcl_int_names[type],
