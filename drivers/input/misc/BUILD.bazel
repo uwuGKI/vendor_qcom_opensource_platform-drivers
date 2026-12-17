@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0
+
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["qpnp-power-on.c"])
+
+kernel_module(
+    name = "qcom_hv_haptics",
+    srcs = ["Kbuild", "Makefile", "qcom-hv-haptics.c"] + [
+        "//vendor/oplus/kernel/vibrator:vibrator_headers",
+        "//vendor/qcom/opensource/platform-drivers:peripherals_compat_sources",
+        "//vendor/qcom/opensource/platform-drivers:shared_compat_sources",
+    ],
+    outs = ["qcom-hv-haptics.ko"],
+    kernel_build = "//device/oneplus/aston:aston_kernel",
+    makefile = ["Makefile"],
+    deps = [
+        "//vendor/oplus/kernel/core:oplus_core_modules",
+        "//vendor/oplus/kernel/vibrator:oplus_vibrator_modules",
+        "//vendor/qcom/opensource/platform-drivers:platform_modules",
+    ],
+)
