@@ -161,7 +161,7 @@ int qcom_icc_get_bw_stub(struct icc_node *node, u32 *avg, u32 *peak)
 }
 EXPORT_SYMBOL(qcom_icc_get_bw_stub);
 
-struct icc_node_data *qcom_icc_xlate_extended(struct of_phandle_args *spec, void *data)
+struct icc_node_data *kalama_icc_xlate_extended(const struct of_phandle_args *spec, void *data)
 {
 	struct icc_node_data *ndata;
 	struct icc_node *node;
@@ -184,7 +184,7 @@ struct icc_node_data *qcom_icc_xlate_extended(struct of_phandle_args *spec, void
 
 	return ndata;
 }
-EXPORT_SYMBOL_GPL(qcom_icc_xlate_extended);
+EXPORT_SYMBOL_GPL(kalama_icc_xlate_extended);
 
 /**
  * qcom_icc_bcm_init - populates bcm aux data and connect qnodes
@@ -456,7 +456,7 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	provider->set = qcom_icc_set_stub;
 	provider->pre_aggregate = qcom_icc_pre_aggregate_stub;
 	provider->aggregate = qcom_icc_aggregate_stub;
-	provider->xlate_extended = qcom_icc_xlate_extended;
+	provider->xlate_extended = kalama_icc_xlate_extended;
 	INIT_LIST_HEAD(&provider->nodes);
 	provider->data = data;
 	provider->get_bw = qcom_icc_get_bw_stub;
