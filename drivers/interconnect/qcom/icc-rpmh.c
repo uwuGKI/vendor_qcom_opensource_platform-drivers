@@ -576,6 +576,9 @@ EXPORT_SYMBOL_GPL(qcom_icc_rpmh_remove);
 
 void qcom_icc_rpmh_sync_state(struct device *dev)
 {
+	dev_info(dev, "icc sync_state (keeping continuous-splash NOC floors active)\n");
+	return;
+#if 0
 	struct platform_device *pdev = to_platform_device(dev);
 	const struct of_device_id *oft = dev->driver->of_match_table;
 	struct qcom_icc_provider *qp = platform_get_drvdata(pdev);
@@ -617,6 +620,7 @@ void qcom_icc_rpmh_sync_state(struct device *dev)
 	}
 
 	mutex_unlock(&probe_list_lock);
+#endif
 }
 EXPORT_SYMBOL(qcom_icc_rpmh_sync_state);
 
