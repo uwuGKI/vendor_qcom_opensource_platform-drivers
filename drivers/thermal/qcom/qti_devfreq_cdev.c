@@ -4,208 +4,164 @@
  * Copyright (c) 2021-2022, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#define pr_fmt(fmt) "%s:%s " fmt, KBUILD_MODNAME, __func__
-
 #include <linux/devfreq.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
-#include <linux/workqueue.h>
-
-#define MAX_RETRY_CNT 20
-#define RETRY_DELAY msecs_to_jiffies(1000)
-#define DEVFREQ_CDEV_NAME "gpu"
-#define DEVFREQ_CDEV "qcom-devfreq-cdev"
 
 struct devfreq_cdev_device {
-	struct device_node *np;
-	struct devfreq *devfreq;
-	struct device *dev;
+	struct device *supplier;
 	unsigned long *freq_table;
-	int cur_state;
-	int max_state;
-	int retry_cnt;
-	struct dev_pm_qos_request qos_max_freq_req;
-	struct delayed_work register_work;
-	struct thermal_cooling_device *cdev;
+	unsigned long cur_state;
+	unsigned long max_state;
+	struct dev_pm_qos_request qos;
 };
 
-static struct devfreq_cdev_device *devfreq_cdev;
-
 static int devfreq_cdev_set_state(struct thermal_cooling_device *cdev,
-					unsigned long state)
+				  unsigned long state)
 {
-	struct devfreq_cdev_device *cdev_data = cdev->devdata;
-	int ret = 0;
-	unsigned long freq;
+	struct devfreq_cdev_device *data = cdev->devdata;
+	int ret;
 
-	if (state > cdev_data->max_state)
+	if (state > data->max_state)
 		return -EINVAL;
-	if (state == cdev_data->cur_state)
+	if (state == data->cur_state)
 		return 0;
-	freq = cdev_data->freq_table[state];
-	pr_debug("cdev:%s Limit:%lu\n", cdev->type, freq);
-	ret = dev_pm_qos_update_request(&cdev_data->qos_max_freq_req, freq);
-	if (ret < 0) {
-		pr_err("Error placing qos request:%u. cdev:%s err:%d\n",
-				freq, cdev->type, ret);
+	ret = dev_pm_qos_update_request(&data->qos, data->freq_table[state]);
+	if (ret < 0)
 		return ret;
-	}
-	cdev_data->cur_state = state;
-
+	WRITE_ONCE(data->cur_state, state);
 	return 0;
 }
 
 static int devfreq_cdev_get_state(struct thermal_cooling_device *cdev,
-					unsigned long *state)
+				  unsigned long *state)
 {
-	struct devfreq_cdev_device *cdev_data = cdev->devdata;
+	struct devfreq_cdev_device *data = cdev->devdata;
 
-	*state = cdev_data->cur_state;
+	*state = READ_ONCE(data->cur_state);
 	return 0;
 }
 
 static int devfreq_cdev_get_max_state(struct thermal_cooling_device *cdev,
-					unsigned long *state)
+				      unsigned long *state)
 {
-	struct devfreq_cdev_device *cdev_data = cdev->devdata;
+	struct devfreq_cdev_device *data = cdev->devdata;
 
-	*state = cdev_data->max_state;
+	*state = data->max_state;
 	return 0;
 }
 
-static struct thermal_cooling_device_ops devfreq_cdev_ops = {
+static const struct thermal_cooling_device_ops devfreq_cdev_ops = {
 	.set_cur_state = devfreq_cdev_set_state,
 	.get_cur_state = devfreq_cdev_get_state,
 	.get_max_state = devfreq_cdev_get_max_state,
 };
 
-static void devfreq_cdev_work(struct work_struct *work)
+static void devfreq_cdev_put_device(void *device)
 {
-	struct devfreq *df = NULL;
-	unsigned long freq = ULONG_MAX;
-	unsigned long *freq_table;
+	put_device(device);
+}
+
+static void devfreq_cdev_remove_qos(void *request)
+{
+	dev_pm_qos_remove_request(request);
+}
+
+static int devfreq_cdev_create_table(struct device *dev,
+				     struct devfreq_cdev_device *data)
+{
 	struct dev_pm_opp *opp;
-	int ret = 0, freq_ct, i;
-	struct devfreq_cdev_device *cdev_data = container_of(work,
-						struct devfreq_cdev_device,
-						register_work.work);
+	unsigned long freq = ULONG_MAX;
+	int count, i;
 
-	df = devfreq_get_devfreq_by_node(cdev_data->np);
-	if (IS_ERR(df)) {
-		ret = PTR_ERR(df);
-		pr_debug("Devfreq not available:%d\n", ret);
-		if (--cdev_data->retry_cnt)
-			queue_delayed_work(system_highpri_wq,
-					&cdev_data->register_work,
-					RETRY_DELAY);
-		return;
-	}
+	count = dev_pm_opp_get_opp_count(data->supplier);
+	if (count <= 0)
+		return count ? count : -EPROBE_DEFER;
+	data->freq_table = devm_kcalloc(dev, count, sizeof(*data->freq_table), GFP_KERNEL);
+	if (!data->freq_table)
+		return -ENOMEM;
 
-	cdev_data->dev = df->dev.parent;
-	cdev_data->devfreq = df;
-	freq_ct = dev_pm_opp_get_opp_count(cdev_data->dev);
-	freq_table = kcalloc(freq_ct, sizeof(*freq_table), GFP_KERNEL);
-	if (!freq_table) {
-		ret = -ENOMEM;
-		return;
-	}
-
-	for (i = 0, freq = ULONG_MAX; i < freq_ct; i++, freq--) {
-
-		opp = dev_pm_opp_find_freq_floor(cdev_data->dev, &freq);
-		if (IS_ERR(opp)) {
-			ret = PTR_ERR(opp);
-			goto qos_exit;
-		}
+	for (i = 0; i < count; i++) {
+		opp = dev_pm_opp_find_freq_floor(data->supplier, &freq);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
 		dev_pm_opp_put(opp);
-
-		freq_table[i] = DIV_ROUND_UP(freq, 1000); //hz to khz
-		pr_debug("%d. freq table:%d\n", i, freq_table[i]);
+		/* Device PM QoS frequencies use kHz and a signed 32-bit value. */
+		if (!freq || DIV_ROUND_UP_ULL(freq, 1000) > S32_MAX)
+			return -ERANGE;
+		data->freq_table[i] = DIV_ROUND_UP_ULL(freq, 1000);
+		freq--;
 	}
-	cdev_data->max_state = freq_ct-1;
-	cdev_data->freq_table = freq_table;
-	ret = dev_pm_qos_add_request(cdev_data->dev,
-					&cdev_data->qos_max_freq_req,
-					DEV_PM_QOS_MAX_FREQUENCY,
-					PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
-	if (ret < 0)
-		goto qos_exit;
-	cdev_data->cdev = thermal_cooling_device_register(DEVFREQ_CDEV_NAME,
-						cdev_data, &devfreq_cdev_ops);
-	if (IS_ERR(cdev_data->cdev)) {
-		pr_err("Cdev register failed for gpu, ret:%d\n",
-			PTR_ERR(cdev_data->cdev));
-		cdev_data->cdev = NULL;
-		goto qos_exit;
-	}
-
-	return;
-
-qos_exit:
-	kfree(cdev_data->freq_table);
-	dev_pm_qos_remove_request(&cdev_data->qos_max_freq_req);
+	data->max_state = count - 1;
+	return 0;
 }
 
 static int devfreq_cdev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct devfreq_cdev_device *data;
+	struct thermal_cooling_device *cdev;
+	struct platform_device *supplier;
+	struct device_node *node;
+	struct devfreq *devfreq;
+	int ret;
 
-	devfreq_cdev = devm_kzalloc(dev, sizeof(*devfreq_cdev), GFP_KERNEL);
-	if (!devfreq_cdev)
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
+	node = of_parse_phandle(dev->of_node, "qcom,devfreq", 0);
+	if (!node)
+		return -EINVAL;
+	supplier = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!supplier)
+		return -EPROBE_DEFER;
+	data->supplier = &supplier->dev;
+	ret = devm_add_action_or_reset(dev, devfreq_cdev_put_device, data->supplier);
+	if (ret)
+		return ret;
+	/* The driver core removes this consumer before unbinding the GPU. */
+	if (!device_link_add(dev, data->supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
+		return -EINVAL;
 
-	devfreq_cdev->np = of_parse_phandle(pdev->dev.of_node,
-				"qcom,devfreq", 0);
-	devfreq_cdev->retry_cnt = MAX_RETRY_CNT;
-
-	INIT_DEFERRABLE_WORK(&devfreq_cdev->register_work, devfreq_cdev_work);
-	queue_delayed_work(system_highpri_wq, &devfreq_cdev->register_work, 0);
-
-	return 0;
-}
-
-static int devfreq_cdev_remove(struct platform_device *pdev)
-{
-	if (devfreq_cdev->cdev) {
-		thermal_cooling_device_unregister(devfreq_cdev->cdev);
-		dev_pm_qos_remove_request(&devfreq_cdev->qos_max_freq_req);
-		kfree(devfreq_cdev->freq_table);
-		devfreq_cdev->cdev = NULL;
-	}
-
-	return 0;
+	devfreq = devfreq_get_devfreq_by_node(data->supplier->of_node);
+	if (IS_ERR(devfreq))
+		return dev_err_probe(dev, -EPROBE_DEFER, "Waiting for GPU devfreq\n");
+	ret = devfreq_cdev_create_table(dev, data);
+	if (ret)
+		return ret;
+	ret = dev_pm_qos_add_request(data->supplier, &data->qos,
+				    DEV_PM_QOS_MAX_FREQUENCY,
+				    PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+	if (ret < 0)
+		return ret;
+	ret = devm_add_action_or_reset(dev, devfreq_cdev_remove_qos, &data->qos);
+	if (ret)
+		return ret;
+	cdev = devm_thermal_of_cooling_device_register(dev, NULL, "gpu", data,
+						      &devfreq_cdev_ops);
+	return PTR_ERR_OR_ZERO(cdev);
 }
 
 static const struct of_device_id devfreq_cdev_match[] = {
-	{.compatible = "qcom,devfreq-cdev"},
+	{ .compatible = "qcom,devfreq-cdev" },
 	{}
 };
+MODULE_DEVICE_TABLE(of, devfreq_cdev_match);
 
 static struct platform_driver devfreq_cdev_driver = {
-	.probe          = devfreq_cdev_probe,
-	.remove         = devfreq_cdev_remove,
-	.driver         = {
-		.name   = DEVFREQ_CDEV,
+	.probe = devfreq_cdev_probe,
+	.driver = {
+		.name = "qcom-devfreq-cdev",
 		.of_match_table = devfreq_cdev_match,
 	},
 };
-
-static int __init devfreq_cdev_init(void)
-{
-	return platform_driver_register(&devfreq_cdev_driver);
-}
-module_init(devfreq_cdev_init);
-
-static void __exit devfreq_cdev_exit(void)
-{
-	platform_driver_unregister(&devfreq_cdev_driver);
-}
-module_exit(devfreq_cdev_exit);
-
+module_platform_driver(devfreq_cdev_driver);
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. devfreq cooling device driver");
 MODULE_LICENSE("GPL v2");
