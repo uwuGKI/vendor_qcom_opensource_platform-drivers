@@ -7933,7 +7933,7 @@ out:
 	return ret;
 }
 
-static int msm_pcie_remove(struct platform_device *pdev)
+static void msm_pcie_remove(struct platform_device *pdev)
 {
 	int ret = 0;
 	int rc_idx;
@@ -7982,7 +7982,7 @@ static int msm_pcie_remove(struct platform_device *pdev)
 out:
 	mutex_unlock(&pcie_drv.drv_lock);
 
-	return ret;
+	return;
 }
 
 static int msm_pcie_link_retrain(struct msm_pcie_dev_t *pcie_dev,

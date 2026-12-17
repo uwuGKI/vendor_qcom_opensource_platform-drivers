@@ -1582,13 +1582,13 @@ err_recv_task:
 	return ret;
 }
 
-static int gh_rm_drv_remove(struct platform_device *pdev)
+static void gh_rm_drv_remove(struct platform_device *pdev)
 {
 	kthread_stop(gh_rm_drv_recv_task);
 	gh_msgq_unregister(gh_rm_msgq_desc);
 	idr_destroy(&gh_rm_call_idr);
 
-	return 0;
+	return;
 }
 
 static struct platform_driver gh_rm_driver = {

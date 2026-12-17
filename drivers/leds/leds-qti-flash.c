@@ -2352,7 +2352,7 @@ static int qti_flash_led_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qti_flash_led_remove(struct platform_device *pdev)
+static void qti_flash_led_remove(struct platform_device *pdev)
 {
 	struct qti_flash_led *led = dev_get_drvdata(&pdev->dev);
 	int i, j;
@@ -2369,7 +2369,7 @@ static int qti_flash_led_remove(struct platform_device *pdev)
 	for (i = 0; (i < led->num_fnodes); i++)
 		led_classdev_flash_unregister(&led->fnode[i].fdev);
 
-	return 0;
+	return;
 }
 
 static int qti_flash_led_freeze(struct device *dev)

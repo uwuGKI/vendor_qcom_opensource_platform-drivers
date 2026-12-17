@@ -240,14 +240,14 @@ static int ocp_notifier_probe(struct platform_device *pdev)
 					 "regulator-ocp", ocp_dev);
 }
 
-static int ocp_notifier_remove(struct platform_device *pdev)
+static void ocp_notifier_remove(struct platform_device *pdev)
 {
 	struct ocp_notifier_dev *ocp_dev = platform_get_drvdata(pdev);
 
 	ipc_log_context_destroy(ocp_dev->ipc_log);
 	idr_destroy(&ocp_dev->regulators);
 
-	return 0;
+	return;
 }
 
 static const struct of_device_id ocp_notifier_of_match[] = {
