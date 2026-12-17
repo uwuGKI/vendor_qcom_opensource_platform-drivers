@@ -20,6 +20,17 @@
 
 #include "ucsi.h"
 
+struct __k618_ucsi_connector_status {
+	u16 change;
+	u16 flags;
+#define UCSI_CONSTAT_PARTNER_TYPE(_f_)		(((_f_) & GENMASK(15, 13)) >> 13)
+#define   UCSI_CONSTAT_PARTNER_TYPE_DEBUG	5
+#define   UCSI_CONSTAT_PARTNER_TYPE_AUDIO	6
+	u32 request_data_obj;
+	u8 pwr_status;
+} __packed;
+
+
 /* PPM specific definitions */
 #define MSG_OWNER_UC			32779
 #define MSG_TYPE_REQ_RESP		1
@@ -432,7 +443,7 @@ static void ucsi_qti_notify_work(struct work_struct *work)
 }
 
 static void ucsi_qti_notify(struct ucsi_dev *udev, unsigned int offset,
-			    struct ucsi_connector_status *status, size_t len)
+			    struct __k618_ucsi_connector_status *status, size_t len)
 {
 	u8 conn_partner_type;
 	bool cmd_requested;
@@ -528,10 +539,45 @@ out:
 	return rc;
 }
 
+static int ucsi_qti_read_version_618(struct ucsi *ucsi, u16 *version)
+{
+	return ucsi_qti_read(ucsi, UCSI_VERSION, version, sizeof(*version));
+}
+
+static int ucsi_qti_read_cci_618(struct ucsi *ucsi, u32 *cci)
+{
+	return ucsi_qti_read(ucsi, UCSI_CCI, cci, sizeof(*cci));
+}
+
+static int ucsi_qti_read_message_in_618(struct ucsi *ucsi, void *val, size_t val_len)
+{
+	return ucsi_qti_read(ucsi, UCSI_MESSAGE_IN, val, val_len);
+}
+
+static int ucsi_qti_sync_control_618(struct ucsi *ucsi, u64 command, u32 *cci,
+				     void *data, size_t size)
+{
+	int ret = ucsi_qti_sync_write(ucsi, UCSI_CONTROL, &command, sizeof(command));
+
+	if (!ret && cci)
+		ret = ucsi_qti_read_cci_618(ucsi, cci);
+	if (!ret && data && cci && (*cci & UCSI_CCI_COMMAND_COMPLETE))
+		ret = ucsi_qti_read_message_in_618(ucsi, data, size);
+	return ret;
+}
+
+static int ucsi_qti_async_control_618(struct ucsi *ucsi, u64 command)
+{
+	return ucsi_qti_async_write(ucsi, UCSI_CONTROL, &command, sizeof(command));
+}
+
 static const struct ucsi_operations ucsi_qti_ops = {
-	.read = ucsi_qti_read,
-	.sync_write = ucsi_qti_sync_write,
-	.async_write = ucsi_qti_async_write
+	.read_version = ucsi_qti_read_version_618,
+	.read_cci = ucsi_qti_read_cci_618,
+	.poll_cci = ucsi_qti_read_cci_618,
+	.read_message_in = ucsi_qti_read_message_in_618,
+	.sync_control = ucsi_qti_sync_control_618,
+	.async_control = ucsi_qti_async_control_618,
 };
 
 static int ucsi_setup(struct ucsi_dev *udev)
