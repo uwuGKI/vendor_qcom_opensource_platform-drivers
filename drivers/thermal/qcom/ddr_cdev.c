@@ -3,101 +3,59 @@
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
  * Copyright (c) 2021 Qualcomm Innovation Center, Inc. All rights reserved.
  */
-#include <linux/module.h>
-#include <linux/thermal.h>
-#include <linux/err.h>
-#include <linux/slab.h>
-#include <linux/of_device.h>
-#include <linux/interconnect.h>
 
-#define DDR_CDEV_NAME "ddr-cdev"
+#include <linux/err.h>
+#include <linux/interconnect.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/overflow.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/thermal.h>
 
 struct ddr_cdev {
-	uint32_t cur_state;
-	uint32_t max_state;
-	struct thermal_cooling_device *cdev;
+	u32 cur_state;
+	u32 max_state;
 	struct icc_path *icc_path;
-	struct device *dev;
-	uint32_t *freq_table;
-	uint32_t freq_table_size;
+	u32 *freq_table;
 };
 
-/**
- * ddr_set_cur_state - callback function to set the ddr state.
- * @cdev: thermal cooling device pointer.
- * @state: set this variable to the current cooling state.
- *
- * Callback for the thermal cooling device to change the
- * DDR state.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int ddr_set_cur_state(struct thermal_cooling_device *cdev,
-				 unsigned long state)
+			      unsigned long state)
 {
-	struct ddr_cdev *ddr_cdev = cdev->devdata;
-	int ret = 0;
+	struct ddr_cdev *data = cdev->devdata;
+	int ret;
 
-	/* Request state should be less than max_level */
-	if (state > ddr_cdev->max_state)
+	if (state > data->max_state)
 		return -EINVAL;
-
-	/* Check if the old cooling action is same as new cooling action */
-	if (ddr_cdev->cur_state == state)
+	if (state == data->cur_state)
 		return 0;
-
-	ret = icc_set_bw(ddr_cdev->icc_path, 0, ddr_cdev->freq_table[state]);
-	if (ret < 0) {
-		dev_err(ddr_cdev->dev, "Error placing DDR freq%u. err:%d\n",
-			ddr_cdev->freq_table[state], ret);
+	ret = icc_set_bw(data->icc_path, 0, data->freq_table[state]);
+	if (ret)
 		return ret;
-	}
-
-	ddr_cdev->cur_state = state;
-
-	return ret;
+	WRITE_ONCE(data->cur_state, state);
+	return 0;
 }
 
-/**
- * ddr_get_cur_state - callback function to get the current cooling
- *				state.
- * @cdev: thermal cooling device pointer.
- * @state: fill this variable with the current cooling state.
- *
- * Callback for the thermal cooling device to return the
- * current DDR state request.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int ddr_get_cur_state(struct thermal_cooling_device *cdev,
-				 unsigned long *state)
+			      unsigned long *state)
 {
-	struct ddr_cdev *ddr_cdev = cdev->devdata;
-	*state = ddr_cdev->cur_state;
+	struct ddr_cdev *data = cdev->devdata;
 
+	*state = READ_ONCE(data->cur_state);
 	return 0;
 }
 
-/**
- * ddr_get_max_state - callback function to get the max cooling state.
- * @cdev: thermal cooling device pointer.
- * @state: fill this variable with the max cooling state.
- *
- * Callback for the thermal cooling device to return the DDR
- * max cooling state.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int ddr_get_max_state(struct thermal_cooling_device *cdev,
-				 unsigned long *state)
+			      unsigned long *state)
 {
-	struct ddr_cdev *ddr_cdev = cdev->devdata;
-	*state = ddr_cdev->max_state;
+	struct ddr_cdev *data = cdev->devdata;
 
+	*state = data->max_state;
 	return 0;
 }
 
-static struct thermal_cooling_device_ops ddr_cdev_ops = {
+static const struct thermal_cooling_device_ops ddr_cdev_ops = {
 	.get_max_state = ddr_get_max_state,
 	.get_cur_state = ddr_get_cur_state,
 	.set_cur_state = ddr_set_cur_state,
@@ -105,125 +63,65 @@ static struct thermal_cooling_device_ops ddr_cdev_ops = {
 
 static int ddr_cdev_probe(struct platform_device *pdev)
 {
-	int ret = 0, opp_ct = 0, bus_width = 1, idx = 0;
-	struct ddr_cdev *ddr_cdev = NULL;
-	struct device_node *np = pdev->dev.of_node;
 	struct device *dev = &pdev->dev;
-	uint32_t *freq_table = NULL;
-	char cdev_name[THERMAL_NAME_LENGTH] = DDR_CDEV_NAME;
+	struct thermal_cooling_device *cdev;
+	struct ddr_cdev *data;
+	u32 bus_width;
+	int count, i, ret;
 
-	ddr_cdev = devm_kzalloc(dev, sizeof(*ddr_cdev), GFP_KERNEL);
-	if (!ddr_cdev)
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
-	ddr_cdev->icc_path = of_icc_get(dev, NULL);
-	if (IS_ERR(ddr_cdev->icc_path)) {
-		ret = PTR_ERR(ddr_cdev->icc_path);
-		if (ret != -EPROBE_DEFER)
-			dev_err(dev, "Unable to register icc path: %d\n",
-					ret);
+	data->icc_path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR(data->icc_path))
+		return dev_err_probe(dev, PTR_ERR(data->icc_path), "Cannot get DDR path\n");
+	if (!data->icc_path)
+		return -ENODEV;
+	count = of_property_count_u32_elems(dev->of_node, "qcom,freq-table");
+	if (count <= 0)
+		return -EINVAL;
+	data->freq_table = devm_kcalloc(dev, (size_t)count + 1,
+				       sizeof(*data->freq_table), GFP_KERNEL);
+	if (!data->freq_table)
+		return -ENOMEM;
+	ret = of_property_read_u32_array(dev->of_node, "qcom,freq-table",
+					&data->freq_table[1], count);
+	if (ret)
 		return ret;
+	ret = of_property_read_u32(dev->of_node, "qcom,bus-width", &bus_width);
+	if (ret)
+		return ret;
+	if (!bus_width)
+		return -EINVAL;
+	for (i = 1; i <= count; i++) {
+		if (check_mul_overflow(data->freq_table[i], bus_width,
+				       &data->freq_table[i]))
+			return -ERANGE;
 	}
-
-	if (!of_find_property(np, "qcom,freq-table", &opp_ct)) {
-		dev_err(dev, "No DDR frequency entries\n");
-		ret = -ENODEV;
-		goto err_exit;
-	}
-
-	if (opp_ct <= 0) {
-		dev_err(dev, "No DDR frequency\n");
-		ret = -ENODEV;
-		goto err_exit;
-	}
-	opp_ct = opp_ct / sizeof(*freq_table);
-
-	/* Add one more entry for 0 or no DDR BW vote */
-	opp_ct++;
-
-	freq_table = devm_kcalloc(dev, opp_ct, sizeof(*freq_table), GFP_KERNEL);
-	if (!freq_table) {
-		ret = -ENOMEM;
-		goto err_exit;
-	}
-	freq_table[0] = 0;
-
-	ret = of_property_read_u32_array(np, "qcom,freq-table",
-			&freq_table[1], opp_ct - 1);
-	if (ret < 0) {
-		dev_err(dev, "DDR frequency read error:%d\n", ret);
-		goto err_exit;
-	}
-
-	ddr_cdev->freq_table = freq_table;
-	ddr_cdev->freq_table_size = opp_ct;
-	ddr_cdev->cur_state = 0;
-	ddr_cdev->max_state = opp_ct - 1;
-	ddr_cdev->dev = dev;
-
-	ret = of_property_read_u32(np, "qcom,bus-width", &bus_width);
-	if (ret < 0) {
-		dev_err(dev, "DDR bus width read error:%d\n", ret);
-		goto err_exit;
-	}
-
-	for (idx = 0; idx < opp_ct; idx++)
-		ddr_cdev->freq_table[idx] *= bus_width;
-
-	ret = icc_set_bw(ddr_cdev->icc_path, 0, freq_table[0]);
-	if (ret < 0) {
-		dev_err(dev, "Error placing DDR freq request. err:%d\n",
-			ret);
-		goto err_exit;
-	}
-
-	ddr_cdev->cdev = thermal_of_cooling_device_register(np, cdev_name,
-					ddr_cdev, &ddr_cdev_ops);
-	if (IS_ERR(ddr_cdev->cdev)) {
-		ret = PTR_ERR(ddr_cdev->cdev);
-		dev_err(dev, "Cdev register failed for %s, ret:%d\n",
-			cdev_name, ret);
-		goto err_exit;
-	}
-	dev_dbg(dev, "Cooling device [%s] registered.\n", cdev_name);
-	dev_set_drvdata(dev, ddr_cdev);
-
-	return 0;
-err_exit:
-	icc_put(ddr_cdev->icc_path);
-
-	return ret;
-}
-
-static int ddr_cdev_remove(struct platform_device *pdev)
-{
-	struct ddr_cdev *ddr_cdev =
-		(struct ddr_cdev *)dev_get_drvdata(&pdev->dev);
-
-	if (ddr_cdev->cdev) {
-		thermal_cooling_device_unregister(ddr_cdev->cdev);
-		ddr_cdev->cdev = NULL;
-	}
-	if (ddr_cdev->icc_path) {
-		icc_set_bw(ddr_cdev->icc_path, 0, ddr_cdev->freq_table[0]);
-		icc_put(ddr_cdev->icc_path);
-		ddr_cdev->icc_path = NULL;
-	}
-
-	return 0;
+	data->max_state = count;
+	/* State zero removes the vote. Keep the 5.15 state-to-bandwidth order. */
+	ret = icc_set_bw(data->icc_path, 0, 0);
+	if (ret)
+		return ret;
+	/* devm_of_icc_get withdraws the vote after the cooling device is removed. */
+	cdev = devm_thermal_of_cooling_device_register(dev, dev->of_node,
+						      "ddr-cdev", data, &ddr_cdev_ops);
+	return PTR_ERR_OR_ZERO(cdev);
 }
 
 static const struct of_device_id ddr_cdev_match[] = {
-	{ .compatible = "qcom,ddr-cooling-device", },
-	{},
+	{ .compatible = "qcom,ddr-cooling-device" },
+	{}
 };
+MODULE_DEVICE_TABLE(of, ddr_cdev_match);
 
 static struct platform_driver ddr_cdev_driver = {
-	.probe		= ddr_cdev_probe,
-	.remove         = ddr_cdev_remove,
-	.driver		= {
+	.probe = ddr_cdev_probe,
+	.driver = {
 		.name = KBUILD_MODNAME,
 		.of_match_table = ddr_cdev_match,
 	},
 };
 module_platform_driver(ddr_cdev_driver);
 MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("QTI DDR thermal bandwidth voting");

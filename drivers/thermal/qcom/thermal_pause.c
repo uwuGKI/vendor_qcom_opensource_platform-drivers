@@ -3,53 +3,50 @@
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
  */
 
-#define pr_fmt(fmt) "%s:%s " fmt, KBUILD_MODNAME, __func__
-
-#include <linux/module.h>
-#include <linux/thermal.h>
-#include <linux/err.h>
-#include <linux/slab.h>
 #include <linux/cpu.h>
-#include <linux/of_device.h>
+#include <linux/cpu_thermal_pause.h>
+#include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
 #include <linux/suspend.h>
-#include <linux/cpumask.h>
-#include <linux/sched/walt.h>
-#include "thermal_zone_internal.h"
+#include <linux/thermal.h>
+#include <linux/thermal_pause.h>
+#include <linux/workqueue.h>
+#include <asm/cpufeature.h>
 
-enum thermal_pause_levels {
-	THERMAL_NO_CPU_PAUSE,
-	THERMAL_GROUP_CPU_PAUSE,
-
-	/* define new pause levels above this line */
-	MAX_THERMAL_PAUSE_LEVEL
-};
-
-#define THERMAL_PAUSE_RETRY_COUNT 5
-
-/* minimum 160mS of time to allow for retry mechanism */
-#define DELAYED_WORK_TICKS 2
-#define THERMAL_PAUSE_DELAYED_RETRY_COUNT 20
+#define THERMAL_PAUSE_RETRIES 20
+#define THERMAL_PAUSE_RETRY_MS 20
 
 struct thermal_pause_cdev {
-	struct list_head		node;
-	cpumask_t			cpu_mask;
-	enum thermal_pause_levels	thermal_pause_level;
-	enum thermal_pause_levels	thermal_pause_req;
-	struct thermal_cooling_device	*cdev;
-	struct device_node		*np;
-	char				cdev_name[THERMAL_NAME_LENGTH];
-	struct work_struct		reg_work;
-	struct delayed_work		pause_delayed_work;
-	int				delayed_work_retries;
+	struct list_head node;
+	cpumask_t cpus;
+	struct device_node *np;
+	struct thermal_cooling_device *cdev;
+	bool requested;
+	bool applied;
 };
 
-static DEFINE_MUTEX(cpus_pause_lock);
-static LIST_HEAD(thermal_pause_cdev_list);
+struct thermal_pause_data {
+	struct device *dev;
+	struct list_head cdevs;
+	struct delayed_work work;
+	struct notifier_block pm_nb;
+	unsigned int retries;
+	bool ready;
+	bool stopping;
+	bool suspended;
+	bool pm_registered;
+};
 
-static struct cpumask cpus_in_max_cooling_level;
-static enum cpuhp_state cpu_hp_online;
-
+static DEFINE_MUTEX(thermal_pause_lock);
 static BLOCKING_NOTIFIER_HEAD(thermal_pause_notifier);
+static cpumask_t cpus_in_max_cooling_level;
+static struct thermal_pause_data *thermal_pause_driver_data;
 
 void thermal_pause_notifier_register(struct notifier_block *n)
 {
@@ -69,446 +66,293 @@ const struct cpumask *thermal_paused_cpumask(void)
 }
 EXPORT_SYMBOL(thermal_paused_cpumask);
 
-static int thermal_pause_hp_online(unsigned int online_cpu)
+static int thermal_pause_apply(struct thermal_pause_data *driver)
 {
-	struct thermal_pause_cdev *thermal_pause_cdev;
-	int ret = 0;
+	struct thermal_pause_cdev *data;
+	cpumask_t requested, applied, changed;
+	int cpu, ret;
 
-	pr_debug("online entry CPU:%d\n", online_cpu);
-
-	mutex_lock(&cpus_pause_lock);
-	list_for_each_entry(thermal_pause_cdev, &thermal_pause_cdev_list, node) {
-		if (cpumask_test_cpu(online_cpu, &thermal_pause_cdev->cpu_mask)
-			&& !thermal_pause_cdev->cdev)
-			queue_work(system_highpri_wq,
-				   &thermal_pause_cdev->reg_work);
+	lockdep_assert_held(&thermal_pause_lock);
+	cpumask_clear(&requested);
+	if (!driver->stopping && !driver->suspended) {
+		list_for_each_entry(data, &driver->cdevs, node) {
+			if (data->requested)
+				cpumask_or(&requested, &requested, &data->cpus);
+		}
 	}
-	mutex_unlock(&cpus_pause_lock);
-	pr_debug("online exit CPU:%d\n", online_cpu);
+	ret = cpu_thermal_pause_set(&requested, &applied);
+	cpumask_xor(&changed, &applied, &cpus_in_max_cooling_level);
+	for_each_cpu(cpu, &changed) {
+		bool paused = cpumask_test_cpu(cpu, &applied);
+
+		if (paused)
+			cpumask_set_cpu(cpu, &cpus_in_max_cooling_level);
+		else
+			cpumask_clear_cpu(cpu, &cpus_in_max_cooling_level);
+		blocking_notifier_call_chain(&thermal_pause_notifier, paused,
+					     (void *)(long)cpu);
+	}
+	list_for_each_entry(data, &driver->cdevs, node)
+		data->applied = data->requested && !driver->suspended &&
+				!driver->stopping &&
+				cpumask_subset(&data->cpus, &applied);
 	return ret;
 }
 
-/**
- * thermal_pause_work - work function to pause a group of cpus at
- *       the specified level.
- *
- * @thermal_pasue_cdev: the cdev currently being processed
- *
- * Function to handle setting the current cpus paused by
- * this driver for the mask specified in the device.
- * it assumes the mutex is locked upon entrance.
- */
-static int thermal_pause_work(struct thermal_pause_cdev *thermal_pause_cdev)
+static void thermal_pause_work(struct work_struct *work)
 {
-	int cpu = 0;
-	int ret = -EBUSY;
-	cpumask_t cpus_to_pause, cpus_to_notify;
+	struct thermal_pause_data *driver = container_of(to_delayed_work(work),
+						struct thermal_pause_data, work);
+	int ret;
 
-	cpumask_copy(&cpus_to_pause, &thermal_pause_cdev->cpu_mask);
-	pr_debug("Pause:%*pbl\n", cpumask_pr_args(&thermal_pause_cdev->cpu_mask));
-
-	mutex_unlock(&cpus_pause_lock);
-	ret = walt_pause_cpus(&cpus_to_pause, PAUSE_THERMAL);
-	mutex_lock(&cpus_pause_lock);
-
-	if (ret == 0) {
-		/* remove CPUs that have already been notified */
-		cpumask_andnot(&cpus_to_notify, &thermal_pause_cdev->cpu_mask,
-			       &cpus_in_max_cooling_level);
-
-		for_each_cpu(cpu, &cpus_to_notify)
-			blocking_notifier_call_chain(&thermal_pause_notifier, 1,
-						     (void *)(long)cpu);
-
-		/* track CPUs currently in cooling level */
-		cpumask_or(&cpus_in_max_cooling_level,
-			   &cpus_in_max_cooling_level,
-			   &thermal_pause_cdev->cpu_mask);
-	} else {
-		/* Failure. These cpus not paused by thermal */
-		pr_err("Error pausing CPU:%*pbl. err:%d\n",
-		       cpumask_pr_args(&thermal_pause_cdev->cpu_mask), ret);
+	mutex_lock(&thermal_pause_lock);
+	if (driver->stopping)
+		goto out;
+	ret = thermal_pause_apply(driver);
+	if (ret) {
+		dev_err_ratelimited(driver->dev, "CPU pause update failed: %d\n", ret);
+		if (driver->retries) {
+			driver->retries--;
+			mod_delayed_work(system_highpri_wq, &driver->work,
+					 msecs_to_jiffies(THERMAL_PAUSE_RETRY_MS));
+		}
 	}
-
-	return ret;
+out:
+	mutex_unlock(&thermal_pause_lock);
 }
 
-/**
- * thermal_resume_work - work function to unpause a
- *       group of cpus in the mask for this cdev
- *
- * @thermal_pasue_cdev: the cdev currently being processed
- *
- * Function to handle enabling the group of cpus in the cdev.
- * This is performed as a work function to avoid conflicts
- * between a hotplug event invoking a pause cooling device,
- * and a thermal event invoking a pause cooling device.
- */
-static int thermal_resume_work(struct thermal_pause_cdev *thermal_pause_cdev)
-{
-	int cpu = 0;
-	int ret = -ENODEV;
-	cpumask_t cpus_to_unpause, new_paused_cpus, cpus_to_notify;
-	struct thermal_pause_cdev *cdev;
-
-	cpumask_copy(&cpus_to_unpause, &thermal_pause_cdev->cpu_mask);
-	pr_debug("Unpause:%*pbl\n", cpumask_pr_args(&cpus_to_unpause));
-
-	mutex_unlock(&cpus_pause_lock);
-	ret = walt_resume_cpus(&cpus_to_unpause, PAUSE_THERMAL);
-	mutex_lock(&cpus_pause_lock);
-
-	if (ret == 0) {
-		/* gather up the cpus paused state from all the cdevs */
-		cpumask_clear(&new_paused_cpus);
-		list_for_each_entry(cdev, &thermal_pause_cdev_list, node) {
-			if (!cdev->thermal_pause_level || cdev == thermal_pause_cdev)
-				continue;
-			cpumask_or(&new_paused_cpus, &new_paused_cpus, &cdev->cpu_mask);
-		}
-
-		/* remove CPUs that will remain paused */
-		cpumask_andnot(&cpus_to_notify, &cpus_in_max_cooling_level, &new_paused_cpus);
-
-		/* Notify for each CPU that we intended to resume */
-		for_each_cpu(cpu, &cpus_to_notify)
-			blocking_notifier_call_chain(&thermal_pause_notifier, 0,
-						     (void *)(long)cpu);
-
-		/* update the cpus cooling mask */
-		cpumask_copy(&cpus_in_max_cooling_level, &new_paused_cpus);
-	} else {
-		/* Failure. Ref-count for cpus controlled by thermal still set */
-		pr_err("Error resuming CPU:%*pbl. err:%d\n",
-		       cpumask_pr_args(&thermal_pause_cdev->cpu_mask), ret);
-	}
-
-	return ret;
-}
-
-/**
- * thermal_pause_set_update_work: Enforce Requested State
- *
- * @work: the work structure for this work
- *
- * Enforce the most recent requested cooling state, if
- * it is a mismatch with the current state. Since the
- * request is made in a different context from the
- * enforcement, it is possible to have an updated request
- * after completing the resume/pause request.
- *
- * Handle a post-operation mismatch between the cooling state
- * and the requested state.
- *
- * This is performed as a work function to avoid conflicts
- * between a hotplug event invoking a pause cooling device,
- * and a thermal event invoking a pause cooling device.
- */
-static void thermal_pause_update_work(struct work_struct *work)
-{
-	int ret = 0;
-	int retcnt = THERMAL_PAUSE_RETRY_COUNT;
-	struct thermal_pause_cdev *thermal_pause_cdev =
-		container_of(work, struct thermal_pause_cdev, pause_delayed_work.work);
-
-	mutex_lock(&cpus_pause_lock);
-
-retry:
-	if (thermal_pause_cdev->thermal_pause_req != thermal_pause_cdev->thermal_pause_level) {
-		if (thermal_pause_cdev->thermal_pause_req == THERMAL_NO_CPU_PAUSE) {
-			ret = thermal_resume_work(thermal_pause_cdev);
-			if (ret >= 0)
-				thermal_pause_cdev->thermal_pause_level = THERMAL_NO_CPU_PAUSE;
-		} else {
-			ret = thermal_pause_work(thermal_pause_cdev);
-			if (ret >= 0)
-				thermal_pause_cdev->thermal_pause_level = THERMAL_GROUP_CPU_PAUSE;
-		}
-		if (ret < 0 && retcnt > 0) {
-			retcnt--;
-			goto retry;
-		}
-	}
-
-	/*
-	 * if the pause/resume operation itself failed (and failed THERMAL_PAUSE_RETRY_COUNT
-	 * times) then ret will be negative here. Do not repeatedly retry if pause itself
-	 * failed, because this can happen indefinitely.
-	 *
-	 * If instead the pause request has been toggled back and forth many times by
-	 * the thermal framework, this can be handled here.
-	 */
-	if (ret >= 0 &&
-	    thermal_pause_cdev->thermal_pause_req != thermal_pause_cdev->thermal_pause_level) {
-		pr_debug("Pause: requested state changed while workfn running\n");
-		retcnt = THERMAL_PAUSE_RETRY_COUNT;
-		goto retry;
-	}
-
-	if (ret < 0) {
-		/* after local retries, still failed.  queue delayed work */
-		if (thermal_pause_cdev->delayed_work_retries > 0) {
-			/* continue a previous retry/delay cycle.  decrement to 0 and stop */
-			queue_delayed_work(system_highpri_wq,
-					   &thermal_pause_cdev->pause_delayed_work,
-					   DELAYED_WORK_TICKS);
-			thermal_pause_cdev->delayed_work_retries--;
-		} else if (thermal_pause_cdev->delayed_work_retries == -1) {
-			/* create a new retry cycle */
-			queue_delayed_work(system_highpri_wq,
-					   &thermal_pause_cdev->pause_delayed_work,
-					   DELAYED_WORK_TICKS);
-			thermal_pause_cdev->delayed_work_retries =
-				THERMAL_PAUSE_DELAYED_RETRY_COUNT;
-		} else {
-			/* Failure even with delayed work retries. Stop */
-			thermal_pause_cdev->delayed_work_retries = -1;
-		}
-	} else {
-		/* operation success, discontinue retry cycle */
-		thermal_pause_cdev->delayed_work_retries = -1;
-	}
-
-	mutex_unlock(&cpus_pause_lock);
-}
-
-/**
- * thermal_pause_set_cur_state - callback function to set the current cooling
- *				level.
- * @cdev: thermal cooling device pointer.
- * @level: set this variable to the current cooling level.
- *
- * Callback for the thermal cooling device to change the cpu pause
- * current cooling level, by making a requested and queueing the
- * work to be done.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int thermal_pause_set_cur_state(struct thermal_cooling_device *cdev,
-				   unsigned long level)
+				       unsigned long state)
 {
-	struct thermal_pause_cdev *thermal_pause_cdev = cdev->devdata;
+	struct thermal_pause_cdev *data = cdev->devdata;
+	struct thermal_pause_data *driver;
+	int ret = 0;
 
-	if (level >= MAX_THERMAL_PAUSE_LEVEL)
+	if (state > 1)
 		return -EINVAL;
-
-	mutex_lock(&cpus_pause_lock);
-
-	if (level)
-		thermal_pause_cdev->thermal_pause_req = THERMAL_GROUP_CPU_PAUSE;
-	else
-		thermal_pause_cdev->thermal_pause_req = THERMAL_NO_CPU_PAUSE;
-
-	queue_delayed_work(system_highpri_wq, &thermal_pause_cdev->pause_delayed_work, 0);
-
-	mutex_unlock(&cpus_pause_lock);
-
-	return 0;
+	mutex_lock(&thermal_pause_lock);
+	driver = thermal_pause_driver_data;
+	if (!driver || driver->stopping) {
+		ret = -ENODEV;
+	} else {
+		data->requested = state;
+		driver->retries = THERMAL_PAUSE_RETRIES;
+		if (driver->ready)
+			mod_delayed_work(system_highpri_wq, &driver->work, 0);
+	}
+	mutex_unlock(&thermal_pause_lock);
+	return ret;
 }
 
-/**
- * thermal_pause_get_cur_state - callback function to get the current cooling
- *				state.
- * @cdev: thermal cooling device pointer.
- * @state: fill this variable with the current cooling state.
- *
- * Callback for the thermal cooling device to return the cpu pause
- * current cooling level
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int thermal_pause_get_cur_state(struct thermal_cooling_device *cdev,
-				   unsigned long *level)
+				       unsigned long *state)
 {
-	struct thermal_pause_cdev *thermal_pause_cdev = cdev->devdata;
+	struct thermal_pause_cdev *data = cdev->devdata;
 
-	*level = thermal_pause_cdev->thermal_pause_level;
-
+	mutex_lock(&thermal_pause_lock);
+	*state = data->applied;
+	mutex_unlock(&thermal_pause_lock);
 	return 0;
 }
 
-/**
- * thermal_pause_get_max_state - callback function to get the max cooling state.
- * @cdev: thermal cooling device pointer.
- * @level: fill this variable with the max cooling level
- *
- * Callback for the thermal cooling device to return the cpu
- * pause max cooling state.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int thermal_pause_get_max_state(struct thermal_cooling_device *cdev,
-				   unsigned long *level)
+				       unsigned long *state)
 {
-	*level = MAX_THERMAL_PAUSE_LEVEL - 1;
+	*state = 1;
 	return 0;
 }
 
-static struct thermal_cooling_device_ops thermal_pause_cooling_ops = {
+static const struct thermal_cooling_device_ops thermal_pause_ops = {
 	.get_max_state = thermal_pause_get_max_state,
 	.get_cur_state = thermal_pause_get_cur_state,
 	.set_cur_state = thermal_pause_set_cur_state,
 };
 
-static void thermal_pause_register_cdev(struct work_struct *work)
+static int thermal_pause_pm_notify(struct notifier_block *nb,
+				   unsigned long event, void *unused)
 {
-	struct thermal_pause_cdev *thermal_pause_cdev =
-			container_of(work, struct thermal_pause_cdev, reg_work);
+	struct thermal_pause_data *driver = container_of(nb,
+						struct thermal_pause_data, pm_nb);
 	int ret = 0;
-	cpumask_t cpus_online;
 
-	cpumask_and(&cpus_online,
-			&thermal_pause_cdev->cpu_mask,
-			cpu_online_mask);
-	if (!cpumask_equal(&thermal_pause_cdev->cpu_mask, &cpus_online))
-		return;
-
-	thermal_pause_cdev->cdev = thermal_of_cooling_device_register(
-					thermal_pause_cdev->np,
-					thermal_pause_cdev->cdev_name,
-					thermal_pause_cdev,
-					&thermal_pause_cooling_ops);
-
-	if (IS_ERR(thermal_pause_cdev->cdev)) {
-		ret = PTR_ERR(thermal_pause_cdev->cdev);
-		pr_err("Cooling register failed for %s, ret:%d\n",
-			thermal_pause_cdev->cdev_name, ret);
-		thermal_pause_cdev->cdev = NULL;
-		return;
+	mutex_lock(&thermal_pause_lock);
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		driver->suspended = true;
+		ret = thermal_pause_apply(driver);
+		if (!ret)
+			break;
+		driver->suspended = false;
+		fallthrough;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		driver->suspended = false;
+		driver->retries = THERMAL_PAUSE_RETRIES;
+		mod_delayed_work(system_highpri_wq, &driver->work, 0);
+		break;
 	}
-	pr_debug("Cooling device [%s] registered.\n",
-			thermal_pause_cdev->cdev_name);
+	mutex_unlock(&thermal_pause_lock);
+	return notifier_from_errno(ret);
+}
+
+static void thermal_pause_cleanup(struct thermal_pause_data *driver)
+{
+	struct thermal_pause_cdev *data;
+	int ret;
+
+	mutex_lock(&thermal_pause_lock);
+	driver->stopping = true;
+	mutex_unlock(&thermal_pause_lock);
+	if (driver->pm_registered)
+		unregister_pm_notifier(&driver->pm_nb);
+	list_for_each_entry(data, &driver->cdevs, node) {
+		if (data->cdev)
+			thermal_cooling_device_unregister(data->cdev);
+	}
+	disable_delayed_work_sync(&driver->work);
+	mutex_lock(&thermal_pause_lock);
+	/* Never leave withdrawn CPUs behind after the controller is released. */
+	while ((ret = thermal_pause_apply(driver))) {
+		dev_err_ratelimited(driver->dev, "CPU resume on detach failed: %d\n", ret);
+		mutex_unlock(&thermal_pause_lock);
+		msleep(THERMAL_PAUSE_RETRY_MS);
+		mutex_lock(&thermal_pause_lock);
+	}
+	thermal_pause_driver_data = NULL;
+	mutex_unlock(&thermal_pause_lock);
+	list_for_each_entry(data, &driver->cdevs, node)
+		of_node_put(data->np);
+}
+
+static int thermal_pause_parse_cpus(struct device_node *node,
+				    struct cpumask *cpus)
+{
+	int count, index, cpu;
+
+	count = of_count_phandle_with_args(node, "qcom,cpus", NULL);
+	if (count <= 0)
+		return -EINVAL;
+	cpumask_clear(cpus);
+	for (index = 0; index < count; index++) {
+		struct device_node *cpu_node = of_parse_phandle(node, "qcom,cpus", index);
+
+		if (!cpu_node)
+			return -EINVAL;
+		cpu = of_cpu_node_to_id(cpu_node);
+		of_node_put(cpu_node);
+		if (cpu < 0 || !cpu_possible(cpu))
+			return -EINVAL;
+		cpumask_set_cpu(cpu, cpus);
+	}
+	if (cpumask_test_cpu(cpumask_first(cpu_possible_mask), cpus))
+		return -EINVAL;
+	if (!cpumask_empty(system_32bit_el0_cpumask()) &&
+	    cpumask_test_cpu(cpumask_first(system_32bit_el0_cpumask()), cpus))
+		return -EINVAL;
+	return 0;
 }
 
 static int thermal_pause_probe(struct platform_device *pdev)
 {
-	int ret = 0, cpu = 0;
-	struct device_node *subsys_np = NULL, *cpu_phandle = NULL;
-	struct device *cpu_dev;
-	struct thermal_pause_cdev *thermal_pause_cdev = NULL;
-	struct device_node *np = pdev->dev.of_node;
-	struct of_phandle_iterator it;
-	cpumask_t cpu_mask;
-	unsigned long mask = 0;
-	const char *alias;
+	struct thermal_pause_data *driver;
+	struct thermal_pause_cdev *data;
+	unsigned int sleep_flags;
+	int ret;
 
-	/*
-	 * cpu pause is first thermal cooling device driver
-	 * which modeprobe in early boot up, hence just register
-	 * for vendor hook to disable cooling stats
-	 */
-	thermal_vendor_hooks_init();
-
-	INIT_LIST_HEAD(&thermal_pause_cdev_list);
-	cpumask_clear(&cpus_in_max_cooling_level);
-
-	for_each_available_child_of_node(np, subsys_np) {
-
-		cpumask_clear(&cpu_mask);
-		mask = 0;
-		of_phandle_iterator_init(&it, subsys_np, "qcom,cpus", NULL, 0);
-		while (of_phandle_iterator_next(&it) == 0) {
-			cpu_phandle = it.node;
-			for_each_possible_cpu(cpu) {
-				cpu_dev = get_cpu_device(cpu);
-				if (cpu_dev && cpu_dev->of_node
-						== cpu_phandle) {
-					cpumask_set_cpu(cpu, &cpu_mask);
-					mask = mask | BIT(cpu);
-					break;
-				}
-			}
-		}
-
-		if (cpumask_empty(&cpu_mask))
-			continue;
-
-		thermal_pause_cdev = devm_kzalloc(&pdev->dev,
-				sizeof(*thermal_pause_cdev), GFP_KERNEL);
-
-		if (!thermal_pause_cdev) {
-			of_node_put(subsys_np);
-			return -ENOMEM;
-		}
-		ret = of_property_read_string(subsys_np,
-				"qcom,cdev-alias", &alias);
-		if (ret)
-			snprintf(thermal_pause_cdev->cdev_name, THERMAL_NAME_LENGTH,
-				"thermal-pause-%X", mask);
-		else
-			strscpy(thermal_pause_cdev->cdev_name, alias,
-					THERMAL_NAME_LENGTH);
-
-		thermal_pause_cdev->thermal_pause_level = false;
-		thermal_pause_cdev->cdev = NULL;
-		thermal_pause_cdev->np = subsys_np;
-		thermal_pause_cdev->delayed_work_retries = -1;
-		cpumask_copy(&thermal_pause_cdev->cpu_mask, &cpu_mask);
-
-		INIT_WORK(&thermal_pause_cdev->reg_work, thermal_pause_register_cdev);
-		INIT_DELAYED_WORK(&thermal_pause_cdev->pause_delayed_work,
-				  thermal_pause_update_work);
-		list_add(&thermal_pause_cdev->node, &thermal_pause_cdev_list);
+	driver = devm_kzalloc(&pdev->dev, sizeof(*driver), GFP_KERNEL);
+	if (!driver)
+		return -ENOMEM;
+	driver->dev = &pdev->dev;
+	INIT_LIST_HEAD(&driver->cdevs);
+	INIT_DELAYED_WORK(&driver->work, thermal_pause_work);
+	driver->pm_nb.notifier_call = thermal_pause_pm_notify;
+	sleep_flags = lock_system_sleep();
+	mutex_lock(&thermal_pause_lock);
+	if (thermal_pause_driver_data) {
+		mutex_unlock(&thermal_pause_lock);
+		unlock_system_sleep(sleep_flags);
+		return -EBUSY;
 	}
+	thermal_pause_driver_data = driver;
+	mutex_unlock(&thermal_pause_lock);
+	platform_set_drvdata(pdev, driver);
 
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "thermal-pause/cdev:online",
-				thermal_pause_hp_online, NULL);
-	if (ret < 0)
-		return ret;
-	cpu_hp_online = ret;
+	for_each_available_child_of_node_scoped(pdev->dev.of_node, node) {
+		data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
+		if (!data) {
+			ret = -ENOMEM;
+			goto cleanup;
+		}
+		ret = thermal_pause_parse_cpus(node, &data->cpus);
+		if (ret)
+			goto cleanup;
+		data->np = of_node_get(node);
+		list_add_tail(&data->node, &driver->cdevs);
+	}
+	if (list_empty(&driver->cdevs)) {
+		ret = -EINVAL;
+		goto cleanup;
+	}
+	ret = register_pm_notifier(&driver->pm_nb);
+	if (ret)
+		goto cleanup;
+	driver->pm_registered = true;
+	list_for_each_entry(data, &driver->cdevs, node) {
+		const char *alias;
+		char name[THERMAL_NAME_LENGTH];
 
+		if (of_property_read_string(data->np, "qcom,cdev-alias", &alias)) {
+			snprintf(name, sizeof(name), "thermal-pause-%lX",
+				 cpumask_bits(&data->cpus)[0]);
+			alias = name;
+		}
+		data->cdev = thermal_of_cooling_device_register(data->np, alias, data,
+							     &thermal_pause_ops);
+		if (IS_ERR(data->cdev)) {
+			ret = PTR_ERR(data->cdev);
+			data->cdev = NULL;
+			goto cleanup;
+		}
+	}
+	mutex_lock(&thermal_pause_lock);
+	driver->ready = true;
+	driver->retries = THERMAL_PAUSE_RETRIES;
+	mod_delayed_work(system_highpri_wq, &driver->work, 0);
+	mutex_unlock(&thermal_pause_lock);
+	unlock_system_sleep(sleep_flags);
 	return 0;
+cleanup:
+	thermal_pause_cleanup(driver);
+	unlock_system_sleep(sleep_flags);
+	return ret;
 }
 
 static void thermal_pause_remove(struct platform_device *pdev)
 {
-	struct thermal_pause_cdev *thermal_pause_cdev = NULL, *next = NULL;
-	int ret = 0;
+	unsigned int sleep_flags = lock_system_sleep();
 
-	thermal_vendor_hooks_exit();
-
-	if (cpu_hp_online) {
-		cpuhp_remove_state_nocalls(cpu_hp_online);
-		cpu_hp_online = 0;
-	}
-
-	mutex_lock(&cpus_pause_lock);
-	list_for_each_entry_safe(thermal_pause_cdev, next,
-			&thermal_pause_cdev_list, node) {
-
-		/* for each asserted cooling device, resume the CPUs */
-		if (thermal_pause_cdev->thermal_pause_level) {
-			thermal_pause_cdev->thermal_pause_req = THERMAL_NO_CPU_PAUSE;
-			queue_delayed_work(system_highpri_wq,
-					   &thermal_pause_cdev->pause_delayed_work, 0);
-		}
-
-		if (thermal_pause_cdev->cdev)
-			thermal_cooling_device_unregister(
-					thermal_pause_cdev->cdev);
-		list_del(&thermal_pause_cdev->node);
-	}
-
-	mutex_unlock(&cpus_pause_lock);
-
-	/* if the resume failed, thermal still controls the CPUs.
-	 * ensure that the error is passed to the caller.
-	 */
+	thermal_pause_cleanup(platform_get_drvdata(pdev));
+	unlock_system_sleep(sleep_flags);
 }
 
 static const struct of_device_id thermal_pause_match[] = {
-	{ .compatible = "qcom,thermal-pause", },
-	{},
+	{ .compatible = "qcom,thermal-pause" },
+	{}
 };
+MODULE_DEVICE_TABLE(of, thermal_pause_match);
 
 static struct platform_driver thermal_pause_driver = {
-	.probe		= thermal_pause_probe,
-	.remove         = thermal_pause_remove,
-	.driver		= {
-		.name		= KBUILD_MODNAME,
+	.probe = thermal_pause_probe,
+	.remove = thermal_pause_remove,
+	.driver = {
+		.name = KBUILD_MODNAME,
 		.of_match_table = thermal_pause_match,
 	},
 };
-
 module_platform_driver(thermal_pause_driver);
+
+MODULE_DESCRIPTION("QTI CPU pause cooling using the native scheduler hotplug state");
 MODULE_LICENSE("GPL v2");

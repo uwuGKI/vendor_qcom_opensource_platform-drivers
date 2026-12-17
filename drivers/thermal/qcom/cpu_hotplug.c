@@ -3,295 +3,286 @@
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
  * Copyright (c) 2021,2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
-#include <linux/module.h>
-#include <linux/platform_device.h>
-#include <linux/thermal.h>
-#include <linux/err.h>
-#include <linux/slab.h>
-#include <linux/cpu.h>
-#include <linux/device.h>
 
-#define CPU_HOTPLUG_LEVEL 1
+#include <linux/cpu.h>
+#include <linux/err.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/thermal.h>
+
+#define CPU_HOT_MAX_RETRIES 10
+#define CPU_HOT_RETRY_MS 50
 
 struct cpu_hot_cdev {
 	struct list_head node;
-	int cpu_id;
-	bool cpu_hot_state;
-	bool cpu_cur_state;
+	struct device *dev;
+	unsigned int cpu;
+	unsigned int retries;
+	bool requested;
+	bool cur_state;
+	bool offlined;
+	bool stopping;
+	spinlock_t lock;
 	struct thermal_cooling_device *cdev;
-	struct device_node *np;
-	char cdev_name[THERMAL_NAME_LENGTH];
-	struct work_struct reg_work;
-	struct work_struct exec_work;
+	struct delayed_work work;
 };
-static enum cpuhp_state cpu_hp_online;
-static DEFINE_MUTEX(cpu_hot_lock);
-static LIST_HEAD(cpu_hot_cdev_list);
 
-static int cpu_hot_hp_online(unsigned int online_cpu)
+struct cpu_hot_driver_data {
+	struct list_head cdevs;
+	struct hlist_node hotplug_node;
+	bool hotplug_registered;
+};
+
+static int cpu_hp_online;
+
+static int cpu_hot_hp_online(unsigned int cpu, struct hlist_node *node)
 {
-	struct cpu_hot_cdev *cpu_hot_cdev;
-	int ret = 0;
+	struct cpu_hot_driver_data *driver =
+		container_of(node, struct cpu_hot_driver_data, hotplug_node);
+	struct cpu_hot_cdev *data;
+	bool blocked;
 
-	mutex_lock(&cpu_hot_lock);
-	list_for_each_entry(cpu_hot_cdev, &cpu_hot_cdev_list, node) {
-		if (online_cpu != cpu_hot_cdev->cpu_id)
+	list_for_each_entry(data, &driver->cdevs, node) {
+		if (data->cpu != cpu)
 			continue;
-
-		if (cpu_hot_cdev->cdev) {
-			if (cpu_hot_cdev->cpu_hot_state) {
-				pr_debug("Offline CPU:%d\n",
-						online_cpu);
-				ret = NOTIFY_BAD;
-			}
-		} else
-			queue_work(system_highpri_wq, &cpu_hot_cdev->reg_work);
-
-		break;
+		spin_lock(&data->lock);
+		blocked = data->requested && !data->stopping;
+		spin_unlock(&data->lock);
+		if (blocked)
+			return -EBUSY;
 	}
-	mutex_unlock(&cpu_hot_lock);
-
-	return ret;
+	return 0;
 }
 
-/**
- * cpu_hot_set_cur_state - callback function to set the current cooling
- *				state.
- * @cdev: thermal cooling device pointer.
- * @state: set this variable to the current cooling state.
- *
- * Callback for the thermal cooling device to change the cpu hotplug
- * current cooling state.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int cpu_hot_set_cur_state(struct thermal_cooling_device *cdev,
-				 unsigned long state)
+				  unsigned long state)
 {
-	struct cpu_hot_cdev *cpu_hot_cdev = cdev->devdata;
+	struct cpu_hot_cdev *data = cdev->devdata;
 
-	if (cpu_hot_cdev->cpu_id == -1)
-		return -ENODEV;
-
-	/* Request state should be less than max_level */
-	if (state > CPU_HOTPLUG_LEVEL)
+	if (state > 1)
 		return -EINVAL;
-
-	state = !!state;
-	/* Check if the old cooling action is same as new cooling action */
-	if (cpu_hot_cdev->cpu_hot_state == state)
-		return 0;
-
-	mutex_lock(&cpu_hot_lock);
-	cpu_hot_cdev->cpu_hot_state = state;
-	mutex_unlock(&cpu_hot_lock);
-	queue_work(system_highpri_wq, &cpu_hot_cdev->exec_work);
-
+	spin_lock(&data->lock);
+	if (data->stopping) {
+		spin_unlock(&data->lock);
+		return -ENODEV;
+	}
+	data->requested = state != 0;
+	data->retries = CPU_HOT_MAX_RETRIES;
+	mod_delayed_work(system_highpri_wq, &data->work, 0);
+	spin_unlock(&data->lock);
 	return 0;
 }
 
-/**
- * cpu_hot_get_cur_state - callback function to get the current cooling
- *				state.
- * @cdev: thermal cooling device pointer.
- * @state: fill this variable with the current cooling state.
- *
- * Callback for the thermal cooling device to return the cpu hotplug
- * current cooling state.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int cpu_hot_get_cur_state(struct thermal_cooling_device *cdev,
-				 unsigned long *state)
+				  unsigned long *state)
 {
-	struct cpu_hot_cdev *cpu_hot_cdev = cdev->devdata;
+	struct cpu_hot_cdev *data = cdev->devdata;
 
-	mutex_lock(&cpu_hot_lock);
-	*state = (cpu_hot_cdev->cpu_hot_state) ?
-			CPU_HOTPLUG_LEVEL : 0;
-	mutex_unlock(&cpu_hot_lock);
-
+	spin_lock(&data->lock);
+	*state = data->cur_state;
+	spin_unlock(&data->lock);
 	return 0;
 }
 
-/**
- * cpu_hot_get_max_state - callback function to get the max cooling state.
- * @cdev: thermal cooling device pointer.
- * @state: fill this variable with the max cooling state.
- *
- * Callback for the thermal cooling device to return the cpu
- * hotplug max cooling state.
- *
- * Return: 0 on success, an error code otherwise.
- */
 static int cpu_hot_get_max_state(struct thermal_cooling_device *cdev,
-				 unsigned long *state)
+				  unsigned long *state)
 {
-	*state = CPU_HOTPLUG_LEVEL;
+	*state = 1;
 	return 0;
 }
 
-static struct thermal_cooling_device_ops cpu_hot_cooling_ops = {
+static const struct thermal_cooling_device_ops cpu_hot_cooling_ops = {
 	.get_max_state = cpu_hot_get_max_state,
 	.get_cur_state = cpu_hot_get_cur_state,
 	.set_cur_state = cpu_hot_set_cur_state,
 };
 
-static void cpu_hot_execute_cdev(struct work_struct *work)
+static void cpu_hot_execute(struct work_struct *work)
 {
-	struct cpu_hot_cdev *cpu_hot_cdev =
-			container_of(work, struct cpu_hot_cdev, exec_work);
-	int ret = 0, cpu = 0;
-
-	mutex_lock(&cpu_hot_lock);
-	cpu = cpu_hot_cdev->cpu_id;
-	if (cpu_hot_cdev->cpu_hot_state == CPU_HOTPLUG_LEVEL) {
-		if (!cpu_hot_cdev->cpu_cur_state)
-			goto unlock_exit;
-		mutex_unlock(&cpu_hot_lock);
-		ret = remove_cpu(cpu);
-		mutex_lock(&cpu_hot_lock);
-		if (ret < 0)
-			pr_err("CPU:%d offline error:%d\n", cpu, ret);
-		else
-			cpu_hot_cdev->cpu_cur_state = false;
-	} else {
-		if (cpu_hot_cdev->cpu_cur_state)
-			goto unlock_exit;
-		mutex_unlock(&cpu_hot_lock);
-		ret = add_cpu(cpu);
-		mutex_lock(&cpu_hot_lock);
-		if (ret)
-			pr_err("CPU:%d online error:%d\n", cpu, ret);
-		else
-			cpu_hot_cdev->cpu_cur_state = true;
-	}
-unlock_exit:
-	mutex_unlock(&cpu_hot_lock);
-}
-
-static void cpu_hot_register_cdev(struct work_struct *work)
-{
-	struct cpu_hot_cdev *cpu_hot_cdev =
-			container_of(work, struct cpu_hot_cdev, reg_work);
+	struct cpu_hot_cdev *data = container_of(to_delayed_work(work),
+						 struct cpu_hot_cdev, work);
+	bool requested, did_offline = false;
 	int ret = 0;
 
-	cpu_hot_cdev->cdev = thermal_of_cooling_device_register(
-					cpu_hot_cdev->np,
-					cpu_hot_cdev->cdev_name,
-					cpu_hot_cdev,
-					&cpu_hot_cooling_ops);
-	if (IS_ERR(cpu_hot_cdev->cdev)) {
-		ret = PTR_ERR(cpu_hot_cdev->cdev);
-		pr_err("Cooling register failed for %s, ret:%d\n",
-			cpu_hot_cdev->cdev_name, ret);
-		cpu_hot_cdev->cdev = NULL;
-		return;
+	for (;;) {
+		spin_lock(&data->lock);
+		if (data->stopping) {
+			spin_unlock(&data->lock);
+			return;
+		}
+		requested = data->requested;
+		spin_unlock(&data->lock);
+
+		/* CPU hotplug may call cpu_hot_hp_online, so hold no driver lock. */
+		if (requested) {
+			if (!cpu_online(data->cpu)) {
+				ret = 0;
+				did_offline = data->offlined;
+			} else {
+				ret = remove_cpu(data->cpu);
+				if (!ret)
+					did_offline = true;
+			}
+		} else {
+			if (!data->offlined) {
+				ret = 0;
+				did_offline = false;
+			} else {
+				ret = add_cpu(data->cpu);
+				if (!ret)
+					did_offline = false;
+			}
+		}
+		if (ret) {
+			dev_err(data->dev, "CPU%u hotplug state %u failed: %d\n",
+				data->cpu, requested, ret);
+			spin_lock(&data->lock);
+			if (!data->stopping && data->requested == requested &&
+			    data->retries) {
+				data->retries--;
+				mod_delayed_work(system_highpri_wq, &data->work,
+						 msecs_to_jiffies(CPU_HOT_RETRY_MS));
+			}
+			spin_unlock(&data->lock);
+			return;
+		}
+		spin_lock(&data->lock);
+		data->offlined = did_offline;
+		data->cur_state = requested;
+		if (data->requested == requested) {
+			spin_unlock(&data->lock);
+			return;
+		}
+		spin_unlock(&data->lock);
 	}
-	pr_debug("Cooling device [%s] registered.\n", cpu_hot_cdev->cdev_name);
+}
+
+static void cpu_hot_cleanup(struct cpu_hot_driver_data *driver)
+{
+	struct cpu_hot_cdev *data;
+	int ret;
+
+	list_for_each_entry(data, &driver->cdevs, node) {
+		spin_lock(&data->lock);
+		data->stopping = true;
+		spin_unlock(&data->lock);
+	}
+	if (driver->hotplug_registered)
+		cpuhp_state_remove_instance_nocalls(cpu_hp_online, &driver->hotplug_node);
+	list_for_each_entry(data, &driver->cdevs, node) {
+		if (data->cdev)
+			thermal_cooling_device_unregister(data->cdev);
+		disable_delayed_work_sync(&data->work);
+		if (data->offlined) {
+			ret = add_cpu(data->cpu);
+			if (ret)
+				dev_err(data->dev, "Cannot restore CPU%u: %d\n", data->cpu, ret);
+		}
+	}
 }
 
 static int cpu_hot_probe(struct platform_device *pdev)
 {
-	int ret = 0, cpu = 0;
-	struct device_node *dev_phandle, *subsys_np = NULL;
-	struct device *cpu_dev;
-	struct cpu_hot_cdev *cpu_hot_cdev = NULL;
-	struct device_node *np = pdev->dev.of_node;
-	const char *alias;
+	struct cpu_hot_driver_data *driver;
+	struct cpu_hot_cdev *data;
+	struct thermal_cooling_device *cdev;
+	int ret;
 
-	INIT_LIST_HEAD(&cpu_hot_cdev_list);
-	for_each_available_child_of_node(np, subsys_np) {
-		cpu_hot_cdev = devm_kzalloc(&pdev->dev,
-				sizeof(*cpu_hot_cdev), GFP_KERNEL);
-		if (!cpu_hot_cdev) {
-			of_node_put(subsys_np);
-			return -ENOMEM;
-		}
-		cpu_hot_cdev->cpu_id = -1;
-		cpu_hot_cdev->cpu_hot_state = false;
-		cpu_hot_cdev->cpu_cur_state = true;
-		cpu_hot_cdev->cdev = NULL;
-		cpu_hot_cdev->np = subsys_np;
+	driver = devm_kzalloc(&pdev->dev, sizeof(*driver), GFP_KERNEL);
+	if (!driver)
+		return -ENOMEM;
+	INIT_LIST_HEAD(&driver->cdevs);
+	platform_set_drvdata(pdev, driver);
+	for_each_available_child_of_node_scoped(pdev->dev.of_node, node) {
+		struct device_node *cpu_node;
+		const char *alias;
+		char name[THERMAL_NAME_LENGTH];
+		int cpu;
 
-		dev_phandle = of_parse_phandle(subsys_np, "qcom,cpu", 0);
-		for_each_possible_cpu(cpu) {
-			cpu_dev = get_cpu_device(cpu);
-			if (cpu_dev && cpu_dev->of_node == dev_phandle) {
-				cpu_hot_cdev->cpu_id = cpu;
-				break;
-			}
+		cpu_node = of_parse_phandle(node, "qcom,cpu", 0);
+		cpu = of_cpu_node_to_id(cpu_node);
+		of_node_put(cpu_node);
+		if (cpu < 0) {
+			ret = -EINVAL;
+			goto cleanup;
 		}
-		if (cpu_hot_cdev->cpu_id == -1) {
-			dev_err(&pdev->dev, "Invalid CPU phandle\n");
-			continue;
+		data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
+		if (!data) {
+			ret = -ENOMEM;
+			goto cleanup;
 		}
-		ret = of_property_read_string(subsys_np,
-				"qcom,cdev-alias", &alias);
-		if (ret)
-			snprintf(cpu_hot_cdev->cdev_name, THERMAL_NAME_LENGTH, "cpu-hotplug%d",
-					cpu_hot_cdev->cpu_id);
-		else
-			strscpy(cpu_hot_cdev->cdev_name, alias,
-					THERMAL_NAME_LENGTH);
-		INIT_WORK(&cpu_hot_cdev->reg_work,
-				cpu_hot_register_cdev);
-		INIT_WORK(&cpu_hot_cdev->exec_work,
-				cpu_hot_execute_cdev);
-		list_add(&cpu_hot_cdev->node, &cpu_hot_cdev_list);
+		data->dev = &pdev->dev;
+		data->cpu = cpu;
+		spin_lock_init(&data->lock);
+		INIT_DELAYED_WORK(&data->work, cpu_hot_execute);
+		list_add_tail(&data->node, &driver->cdevs);
+		if (of_property_read_string(node, "qcom,cdev-alias", &alias)) {
+			snprintf(name, sizeof(name), "cpu-hotplug%u", data->cpu);
+			alias = name;
+		}
+		cdev = thermal_of_cooling_device_register(node, alias, data,
+							 &cpu_hot_cooling_ops);
+		if (IS_ERR(cdev)) {
+			ret = PTR_ERR(cdev);
+			goto cleanup;
+		}
+		data->cdev = cdev;
 	}
-
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "cpu-hotplug/cdev:online",
-				cpu_hot_hp_online, NULL);
-	if (ret < 0)
-		return ret;
-	cpu_hp_online = ret;
-
+	if (list_empty(&driver->cdevs))
+		return -EINVAL;
+	/* Registration is independent of whether each CPU is currently online. */
+	ret = cpuhp_state_add_instance_nocalls(cpu_hp_online, &driver->hotplug_node);
+	if (ret)
+		goto cleanup;
+	driver->hotplug_registered = true;
 	return 0;
+cleanup:
+	cpu_hot_cleanup(driver);
+	return ret;
 }
 
 static void cpu_hot_remove(struct platform_device *pdev)
 {
-	struct cpu_hot_cdev *cpu_hot_cdev = NULL, *next = NULL;
-	int ret = 0;
-
-	if (cpu_hp_online) {
-		cpuhp_remove_state_nocalls(cpu_hp_online);
-		cpu_hp_online = 0;
-	}
-
-	mutex_lock(&cpu_hot_lock);
-	list_for_each_entry_safe(cpu_hot_cdev, next, &cpu_hot_cdev_list, node) {
-		if (!cpu_hot_cdev->cdev)
-			goto loop_skip;
-		thermal_cooling_device_unregister(cpu_hot_cdev->cdev);
-		if (cpu_hot_cdev->cpu_hot_state) {
-			cpu_hot_cdev->cpu_hot_state = false;
-			ret = add_cpu(cpu_hot_cdev->cpu_id);
-			if (ret)
-				pr_err("CPU:%d online error:%d\n",
-						cpu_hot_cdev->cpu_id, ret);
-		}
-loop_skip:
-		list_del(&cpu_hot_cdev->node);
-	}
-	mutex_unlock(&cpu_hot_lock);
-
+	cpu_hot_cleanup(platform_get_drvdata(pdev));
 }
 
 static const struct of_device_id cpu_hot_match[] = {
-	{ .compatible = "qcom,cpu-hotplug", },
-	{},
+	{ .compatible = "qcom,cpu-hotplug" },
+	{}
 };
+MODULE_DEVICE_TABLE(of, cpu_hot_match);
 
 static struct platform_driver cpu_hot_driver = {
-	.probe		= cpu_hot_probe,
-	.remove         = cpu_hot_remove,
-	.driver		= {
+	.probe = cpu_hot_probe,
+	.remove = cpu_hot_remove,
+	.driver = {
 		.name = KBUILD_MODNAME,
 		.of_match_table = cpu_hot_match,
 	},
 };
-module_platform_driver(cpu_hot_driver);
+
+static int __init cpu_hot_init(void)
+{
+	int ret;
+
+	cpu_hp_online = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN,
+			"cpu-hotplug/cdev:online", cpu_hot_hp_online, NULL);
+	if (cpu_hp_online < 0)
+		return cpu_hp_online;
+	ret = platform_driver_register(&cpu_hot_driver);
+	if (ret)
+		cpuhp_remove_multi_state(cpu_hp_online);
+	return ret;
+}
+module_init(cpu_hot_init);
+
+static void __exit cpu_hot_exit(void)
+{
+	platform_driver_unregister(&cpu_hot_driver);
+	cpuhp_remove_multi_state(cpu_hp_online);
+}
+module_exit(cpu_hot_exit);
 MODULE_DESCRIPTION("CPU Hotplug cooling device driver");
 MODULE_LICENSE("GPL v2");

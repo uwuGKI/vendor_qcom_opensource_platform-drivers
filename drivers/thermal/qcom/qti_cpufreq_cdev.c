@@ -4,8 +4,6 @@
  * Copyright (c) 2021-2023, 2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#define pr_fmt(fmt) "%s:%s " fmt, KBUILD_MODNAME, __func__
-
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/module.h>
@@ -13,272 +11,312 @@
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 
 #define MAX_RETRY_CNT 20
 #define RETRY_DELAY msecs_to_jiffies(1000)
-#define CPUFREQ_CDEV_NAME "cpu%d"
-#define CPUFREQ_CDEV "qcom-cpufreq-cdev"
 
 struct cpufreq_cdev_device {
 	struct list_head node;
+	struct device *dev;
 	struct thermal_cooling_device *cdev;
-	int cpu;
+	unsigned int cpu;
 	unsigned long cur_state;
 	unsigned long max_state;
 	unsigned int *freq_table;
-	int retry_cnt;
-	struct freq_qos_request qos_max_freq_req;
-	char cdev_name[THERMAL_NAME_LENGTH];
+	atomic_t retries;
+	struct freq_qos_request qos;
+	char name[THERMAL_NAME_LENGTH];
 	struct cpufreq_policy *policy;
 	struct delayed_work register_work;
 };
 
-static DEFINE_MUTEX(qti_cpufreq_cdev_lock);
-static LIST_HEAD(qti_cpufreq_cdev_list);
-static enum cpuhp_state cpu_hp_online;
+struct cpufreq_cdev_driver_data {
+	struct list_head cdevs;
+	struct hlist_node hotplug_node;
+	struct notifier_block policy_nb;
+	bool policy_nb_registered;
+};
 
-static unsigned int state_to_cpufreq(struct cpufreq_cdev_device *cdev_data,
-					   unsigned long state)
-{
-	return cdev_data->freq_table ?
-			cdev_data->freq_table[state] : UINT_MAX;
-}
+static int cpu_hp_online;
 
 static int cpufreq_cdev_set_state(struct thermal_cooling_device *cdev,
-					unsigned long state)
+				  unsigned long state)
 {
-	struct cpufreq_cdev_device *cdev_data = cdev->devdata;
-	int ret = 0;
-	unsigned int freq;
+	struct cpufreq_cdev_device *data = cdev->devdata;
+	int ret;
 
-	if (state > cdev_data->max_state)
+	if (state > data->max_state)
 		return -EINVAL;
-	if (state == cdev_data->cur_state)
+	if (state == data->cur_state)
 		return 0;
-
-	if (freq_qos_request_active(&cdev_data->qos_max_freq_req)) {
-		freq = state_to_cpufreq(cdev_data, state);
-		pr_debug("cdev:%s Limit:%u\n", cdev->type, freq);
-		ret = freq_qos_update_request(&cdev_data->qos_max_freq_req,
-						freq);
-		if (ret < 0) {
-			pr_err("Error placing qos request:%u. cdev:%s err:%d\n",
-				freq, cdev->type, ret);
-			return ret;
-		}
-	}
-	cdev_data->cur_state = state;
-
+	ret = freq_qos_update_request(&data->qos, data->freq_table[state]);
+	if (ret < 0)
+		return ret;
+	WRITE_ONCE(data->cur_state, state);
 	return 0;
 }
 
 static int cpufreq_cdev_get_state(struct thermal_cooling_device *cdev,
-					unsigned long *state)
+				  unsigned long *state)
 {
-	struct cpufreq_cdev_device *cdev_data = cdev->devdata;
+	struct cpufreq_cdev_device *data = cdev->devdata;
 
-	*state = cdev_data->cur_state;
+	*state = READ_ONCE(data->cur_state);
 	return 0;
 }
 
 static int cpufreq_cdev_get_max_state(struct thermal_cooling_device *cdev,
-					unsigned long *state)
+				      unsigned long *state)
 {
-	struct cpufreq_cdev_device *cdev_data = cdev->devdata;
+	struct cpufreq_cdev_device *data = cdev->devdata;
 
-	*state = cdev_data->max_state;
+	*state = data->max_state;
 	return 0;
 }
 
-static struct thermal_cooling_device_ops cpufreq_cdev_ops = {
+static const struct thermal_cooling_device_ops cpufreq_cdev_ops = {
 	.set_cur_state = cpufreq_cdev_set_state,
 	.get_cur_state = cpufreq_cdev_get_state,
 	.get_max_state = cpufreq_cdev_get_max_state,
 };
 
-static void cpufreq_cdev_register(struct work_struct *work)
+static int descending_frequency(const void *left, const void *right)
 {
-	struct cpufreq_cdev_device *cdev_data = container_of(work,
-			struct cpufreq_cdev_device, register_work.work);
-	struct cpufreq_policy *policy = NULL;
-	int freq_count = 0, i;
+	unsigned int a = *(const unsigned int *)left;
+	unsigned int b = *(const unsigned int *)right;
 
-	policy = cpufreq_cpu_get(cdev_data->cpu);
-	if (!policy) {
-		if (--cdev_data->retry_cnt)
-			queue_delayed_work(system_highpri_wq,
-						&cdev_data->register_work,
-						RETRY_DELAY);
-		else
-			pr_err("No policy for CPU:%d\n", cdev_data->cpu);
-
-		return;
-	}
-	freq_count = cpufreq_table_count_valid_entries(policy);
-	if (!freq_count) {
-		pr_debug("CPU%d freq policy table count error%d\n",
-			cdev_data->cpu, freq_count);
-		goto error_exit;
-	}
-
-	cdev_data->freq_table = kmalloc_array(freq_count,
-					sizeof(*cdev_data->freq_table),
-					GFP_KERNEL);
-	if (!cdev_data->freq_table)
-		goto error_exit;
-
-	for (i = 0; i < freq_count; i++) {
-		if (policy->freq_table_sorted ==
-				CPUFREQ_TABLE_SORTED_ASCENDING)
-			cdev_data->freq_table[i] =
-			policy->freq_table[freq_count - i - 1].frequency;
-		else
-			cdev_data->freq_table[i] =
-				policy->freq_table[i].frequency;
-	}
-
-	freq_count--;
-	cdev_data->policy = policy;
-	cdev_data->max_state = freq_count;
-	cdev_data->cur_state = 0;
-	freq_qos_add_request(&policy->constraints,
-			   &cdev_data->qos_max_freq_req, FREQ_QOS_MAX,
-			   state_to_cpufreq(cdev_data, 0));
-	cdev_data->cdev = thermal_cooling_device_register(cdev_data->cdev_name,
-						cdev_data, &cpufreq_cdev_ops);
-	if (IS_ERR(cdev_data->cdev)) {
-		pr_err("Cdev register failed for %s, ret:%d\n",
-			cdev_data->cdev_name, PTR_ERR(cdev_data->cdev));
-		freq_qos_remove_request(&cdev_data->qos_max_freq_req);
-		goto error_exit;
-	}
-
-	pr_debug("Cdev %s registered\n", cdev_data->cdev_name);
-	return;
-error_exit:
-	if (policy)
-		cpufreq_cpu_put(policy);
-	if (cdev_data->cdev)
-		cdev_data->cdev = NULL;
-	kfree(cdev_data->freq_table);
+	return (a < b) - (a > b);
 }
 
-static int cpufreq_cdev_hp_online(unsigned int online_cpu)
+static int cpufreq_cdev_create_table(struct cpufreq_cdev_device *data,
+				     struct cpufreq_policy *policy)
 {
+	struct cpufreq_frequency_table *entry;
+	unsigned int count, i = 0;
 
-	struct cpufreq_cdev_device *cdev_data;
-
-	mutex_lock(&qti_cpufreq_cdev_lock);
-	list_for_each_entry(cdev_data, &qti_cpufreq_cdev_list, node) {
-		if (cdev_data->cpu != online_cpu || cdev_data->cdev)
-			continue;
-		queue_delayed_work(system_highpri_wq, &cdev_data->register_work, 0);
-	}
-	mutex_unlock(&qti_cpufreq_cdev_lock);
+	if (!policy->freq_table)
+		return -ENODEV;
+	count = cpufreq_table_count_valid_entries(policy);
+	if (!count)
+		return -ENODEV;
+	data->freq_table = kmalloc_array(count, sizeof(*data->freq_table), GFP_KERNEL);
+	if (!data->freq_table)
+		return -ENOMEM;
+	cpufreq_for_each_valid_entry(entry, policy->freq_table)
+		data->freq_table[i++] = entry->frequency;
+	sort(data->freq_table, count, sizeof(*data->freq_table), descending_frequency, NULL);
+	data->max_state = count - 1;
 	return 0;
+}
+
+static void cpufreq_cdev_register(struct work_struct *work)
+{
+	struct cpufreq_cdev_device *data = container_of(work,
+				struct cpufreq_cdev_device, register_work.work);
+	struct thermal_cooling_device *cdev;
+	struct cpufreq_policy *policy;
+	int ret;
+
+	if (READ_ONCE(data->cdev))
+		return;
+	policy = cpufreq_cpu_get(data->cpu);
+	if (!policy) {
+		atomic_dec_if_positive(&data->retries);
+		if (cpu_online(data->cpu))
+			queue_delayed_work(system_highpri_wq, &data->register_work,
+					   RETRY_DELAY);
+		return;
+	}
+	down_read(&policy->rwsem);
+	ret = cpufreq_cdev_create_table(data, policy);
+	up_read(&policy->rwsem);
+	if (ret)
+		goto put_policy;
+	ret = freq_qos_add_request(&policy->constraints, &data->qos,
+				   FREQ_QOS_MAX, data->freq_table[0]);
+	if (ret < 0)
+		goto free_table;
+
+	/* Keep the vendor userspace name as an independent frequency-QoS vote. */
+	cdev = thermal_cooling_device_register(data->name, data, &cpufreq_cdev_ops);
+	if (IS_ERR(cdev)) {
+		ret = PTR_ERR(cdev);
+		freq_qos_remove_request(&data->qos);
+		goto free_table;
+	}
+	data->policy = policy;
+	WRITE_ONCE(data->cdev, cdev);
+	return;
+free_table:
+	kfree(data->freq_table);
+	data->freq_table = NULL;
+put_policy:
+	cpufreq_cpu_put(policy);
+	if ((ret == -ENODEV || ret == -EAGAIN) && cpu_online(data->cpu)) {
+		queue_delayed_work(system_highpri_wq, &data->register_work,
+				   RETRY_DELAY);
+		return;
+	}
+	dev_err(data->dev, "Cooling device %s registration failed: %d\n", data->name, ret);
+}
+
+static int cpufreq_cdev_policy_notify(struct notifier_block *nb,
+				      unsigned long val, void *arg)
+{
+	struct cpufreq_cdev_driver_data *driver =
+		container_of(nb, struct cpufreq_cdev_driver_data, policy_nb);
+	struct cpufreq_policy *policy = arg;
+	struct cpufreq_cdev_device *data;
+
+	if (val != CPUFREQ_CREATE_POLICY || !policy)
+		return NOTIFY_DONE;
+
+	list_for_each_entry(data, &driver->cdevs, node) {
+		if (READ_ONCE(data->cdev))
+			continue;
+		if (data->cpu == policy->cpu ||
+		    cpumask_test_cpu(data->cpu, policy->related_cpus)) {
+			atomic_set(&data->retries, MAX_RETRY_CNT);
+			mod_delayed_work(system_highpri_wq, &data->register_work, 0);
+		}
+	}
+	return NOTIFY_OK;
+}
+
+static int cpufreq_cdev_hp_online(unsigned int cpu, struct hlist_node *node)
+{
+	struct cpufreq_cdev_driver_data *driver =
+		container_of(node, struct cpufreq_cdev_driver_data, hotplug_node);
+	struct cpufreq_cdev_device *data;
+
+	list_for_each_entry(data, &driver->cdevs, node) {
+		if (data->cpu != cpu || READ_ONCE(data->cdev))
+			continue;
+		atomic_set(&data->retries, MAX_RETRY_CNT);
+		queue_delayed_work(system_highpri_wq, &data->register_work, 0);
+	}
+	return 0;
+}
+
+static void cpufreq_cdev_cleanup(struct cpufreq_cdev_driver_data *driver)
+{
+	struct cpufreq_cdev_device *data;
+
+	list_for_each_entry(data, &driver->cdevs, node) {
+		disable_delayed_work_sync(&data->register_work);
+		if (data->cdev)
+			thermal_cooling_device_unregister(data->cdev);
+		if (freq_qos_request_active(&data->qos))
+			freq_qos_remove_request(&data->qos);
+		if (data->policy)
+			cpufreq_cpu_put(data->policy);
+		kfree(data->freq_table);
+	}
 }
 
 static int cpufreq_cdev_probe(struct platform_device *pdev)
 {
-	struct cpufreq_cdev_device *cdev_data;
-	struct device_node *np = pdev->dev.of_node, *cpu_phandle = NULL;
-	struct device_node *subsys_np = NULL;
-	struct device *dev = &pdev->dev;
-	struct device *cpu_dev;
-	int cpu = 0, ret = 0;
-	int cpu_count;
-	struct of_phandle_iterator it;
+	struct cpufreq_cdev_driver_data *driver;
+	struct cpufreq_cdev_device *data;
+	int ret;
 
-	mutex_lock(&qti_cpufreq_cdev_lock);
-	for_each_available_child_of_node(np, subsys_np) {
-		of_phandle_iterator_init(&it, subsys_np, "qcom,cpus", NULL, 0);
-		cpu_count = 0;
-		while (of_phandle_iterator_next(&it) == 0) {
-			cpu_phandle = it.node;
-			for_each_possible_cpu(cpu) {
-			cpu_dev = get_cpu_device(cpu);
-			if (cpu_dev && cpu_dev->of_node == cpu_phandle) {
-					cpu_count++;
-					break;
-				}
-			}
-			if (cpu_count)
+	driver = devm_kzalloc(&pdev->dev, sizeof(*driver), GFP_KERNEL);
+	if (!driver)
+		return -ENOMEM;
+	INIT_LIST_HEAD(&driver->cdevs);
+	platform_set_drvdata(pdev, driver);
+	for_each_available_child_of_node_scoped(pdev->dev.of_node, child) {
+		struct device_node *cpu_node;
+		int count, i, cpu = -ENODEV;
+
+		count = of_count_phandle_with_args(child, "qcom,cpus", NULL);
+		if (count <= 0)
+			return -EINVAL;
+		for (i = 0; i < count; i++) {
+			cpu_node = of_parse_phandle(child, "qcom,cpus", i);
+			cpu = of_cpu_node_to_id(cpu_node);
+			of_node_put(cpu_node);
+			if (cpu >= 0)
 				break;
 		}
-		if (!cpu_count)
-			continue;
-		cdev_data = devm_kzalloc(dev, sizeof(*cdev_data), GFP_KERNEL);
-		if (!cdev_data) {
-			mutex_unlock(&qti_cpufreq_cdev_lock);
+		if (cpu < 0)
+			return cpu;
+		data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
+		if (!data)
 			return -ENOMEM;
-		}
-		cdev_data->cpu = cpu;
-		cdev_data->retry_cnt = MAX_RETRY_CNT;
-		snprintf(cdev_data->cdev_name, THERMAL_NAME_LENGTH,
-				subsys_np->name);
-		INIT_DEFERRABLE_WORK(&cdev_data->register_work, cpufreq_cdev_register);
-		list_add(&cdev_data->node, &qti_cpufreq_cdev_list);
+		data->dev = &pdev->dev;
+		data->cpu = cpu;
+		strscpy(data->name, child->name, sizeof(data->name));
+		atomic_set(&data->retries, MAX_RETRY_CNT);
+		INIT_DEFERRABLE_WORK(&data->register_work, cpufreq_cdev_register);
+		list_add_tail(&data->node, &driver->cdevs);
 	}
-	mutex_unlock(&qti_cpufreq_cdev_lock);
-
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "thermal-cpu/cdev:online",
-				cpufreq_cdev_hp_online, NULL);
-	if (ret < 0)
-		return ret;
-	cpu_hp_online = ret;
-
-	return 0;
+	if (list_empty(&driver->cdevs))
+		return -EINVAL;
+	driver->policy_nb.notifier_call = cpufreq_cdev_policy_notify;
+	ret = cpufreq_register_notifier(&driver->policy_nb,
+					CPUFREQ_POLICY_NOTIFIER);
+	if (!ret)
+		driver->policy_nb_registered = true;
+	ret = cpuhp_state_add_instance(cpu_hp_online, &driver->hotplug_node);
+	if (ret) {
+		if (driver->policy_nb_registered)
+			cpufreq_unregister_notifier(&driver->policy_nb,
+						    CPUFREQ_POLICY_NOTIFIER);
+		cpufreq_cdev_cleanup(driver);
+	}
+	return ret;
 }
 
 static void cpufreq_cdev_remove(struct platform_device *pdev)
 {
-	struct cpufreq_cdev_device *cdev_data;
+	struct cpufreq_cdev_driver_data *driver = platform_get_drvdata(pdev);
 
-	mutex_lock(&qti_cpufreq_cdev_lock);
-	if (cpu_hp_online) {
-		cpuhp_remove_state_nocalls(cpu_hp_online);
-		cpu_hp_online = 0;
-	}
-	list_for_each_entry(cdev_data, &qti_cpufreq_cdev_list, node) {
-		if (!cdev_data->cdev)
-			continue;
-		thermal_cooling_device_unregister(cdev_data->cdev);
-		if (freq_qos_request_active(&cdev_data->qos_max_freq_req))
-			freq_qos_remove_request(&cdev_data->qos_max_freq_req);
-		cdev_data->cdev = NULL;
-		cpufreq_cpu_put(cdev_data->policy);
-		kfree(cdev_data->freq_table);
-	}
-	mutex_unlock(&qti_cpufreq_cdev_lock);
+	if (driver->policy_nb_registered)
+		cpufreq_unregister_notifier(&driver->policy_nb,
+					    CPUFREQ_POLICY_NOTIFIER);
+	cpuhp_state_remove_instance_nocalls(cpu_hp_online, &driver->hotplug_node);
+	cpufreq_cdev_cleanup(driver);
 }
 
 static const struct of_device_id cpufreq_cdev_match[] = {
-	{.compatible = "qcom,cpufreq-cdev"},
+	{ .compatible = "qcom,cpufreq-cdev" },
 	{}
 };
+MODULE_DEVICE_TABLE(of, cpufreq_cdev_match);
 
 static struct platform_driver cpufreq_cdev_driver = {
-	.probe          = cpufreq_cdev_probe,
-	.remove         = cpufreq_cdev_remove,
-	.driver         = {
-		.name   = CPUFREQ_CDEV,
+	.probe = cpufreq_cdev_probe,
+	.remove = cpufreq_cdev_remove,
+	.driver = {
+		.name = "qcom-cpufreq-cdev",
 		.of_match_table = cpufreq_cdev_match,
 	},
 };
 
 static int __init cpufreq_cdev_init(void)
 {
-	return platform_driver_register(&cpufreq_cdev_driver);
+	int ret;
+
+	cpu_hp_online = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN,
+			"thermal-cpu/cdev:online", cpufreq_cdev_hp_online, NULL);
+	if (cpu_hp_online < 0)
+		return cpu_hp_online;
+	ret = platform_driver_register(&cpufreq_cdev_driver);
+	if (ret)
+		cpuhp_remove_multi_state(cpu_hp_online);
+	return ret;
 }
 module_init(cpufreq_cdev_init);
 
 static void __exit cpufreq_cdev_exit(void)
 {
 	platform_driver_unregister(&cpufreq_cdev_driver);
+	cpuhp_remove_multi_state(cpu_hp_online);
 }
 module_exit(cpufreq_cdev_exit);
-
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. cpufreq cooling driver");
 MODULE_LICENSE("GPL v2");
