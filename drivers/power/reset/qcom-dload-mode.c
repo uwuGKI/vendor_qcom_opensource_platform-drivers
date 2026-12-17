@@ -1,412 +1,388 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright (c) 2020, 2021 The Linux Foundation. All rights reserved.
- */
+/* Copyright (c) 2020, 2021 The Linux Foundation. All rights reserved. */
 
-#include <linux/delay.h>
-#include <linux/err.h>
-#include <linux/init.h>
-#include <linux/kernel.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/io.h>
-#include <linux/of.h>
-#include <linux/of_address.h>
-#include <linux/platform_device.h>
+#include <linux/kobject.h>
 #include <linux/module.h>
-#include <linux/reboot.h>
-#include <linux/pm.h>
+#include <linux/mutex.h>
+#include <linux/of_address.h>
 #include <linux/panic_notifier.h>
-#include <linux/qcom_scm.h>
-#include <soc/qcom/minidump.h>
+#include <linux/platform_device.h>
+#include <linux/qcom-dload-mode.h>
+#include <linux/reboot.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/syscore_ops.h>
+#include <soc/qcom/minidump.h>
 
-enum qcom_download_dest {
-	QCOM_DOWNLOAD_DEST_UNKNOWN = -1,
-	QCOM_DOWNLOAD_DEST_QPST = 0,
-	QCOM_DOWNLOAD_DEST_EMMC = 2,
-};
+#define DLOAD_NODUMP 0x00
+#define DLOAD_EDL 0x01
+#define DLOAD_FULL 0x10
+#define DLOAD_MINI 0x20
+#define DLOAD_BOTH (DLOAD_FULL | DLOAD_MINI)
+#define DLOAD_DEST_QPST 0
+#define DLOAD_DEST_EMMC 2
+#define DLOAD_RESET_RTC 0x80000005
+#define DLOAD_RESET_TWM 0x80000006
 
 struct qcom_dload {
+	struct kobject kobj;
 	struct notifier_block panic_nb;
 	struct notifier_block reboot_nb;
-	struct kobject kobj;
-
+	struct notifier_block restart_nb;
+	void __iomem *destination;
+	u32 previous_mode;
+	u32 current_mode;
+	u32 reset_type;
 	bool in_panic;
-	void __iomem *dload_dest_addr;
+	bool stopping;
 };
 
-#define to_qcom_dload(o) container_of(o, struct qcom_dload, kobj)
+static DEFINE_MUTEX(dload_mode_lock);
+static struct qcom_dload *active_dload;
+static bool enable_dump = true;
+static u32 dump_mode = DLOAD_FULL;
 
-#define QCOM_DOWNLOAD_BOTHDUMP (QCOM_DOWNLOAD_FULLDUMP | QCOM_DOWNLOAD_MINIDUMP)
-
-static bool enable_dump =
-	IS_ENABLED(CONFIG_POWER_RESET_QCOM_DOWNLOAD_MODE_DEFAULT);
-static enum qcom_download_mode current_download_mode = QCOM_DOWNLOAD_NODUMP;
-static enum qcom_download_mode dump_mode = QCOM_DOWNLOAD_FULLDUMP;
-
-static int set_download_mode(enum qcom_download_mode mode)
+static int set_download_mode(struct qcom_dload *dload, u32 mode, bool retain)
 {
-	if ((mode & QCOM_DOWNLOAD_MINIDUMP) && !msm_minidump_enabled()) {
-		mode &= ~QCOM_DOWNLOAD_MINIDUMP;
-		pr_warn("Minidump not enabled.\n");
+	int ret;
+
+	if ((mode & DLOAD_MINI) && !msm_minidump_enabled()) {
+		mode &= ~DLOAD_MINI;
 		if (!mode)
 			return -ENODEV;
 	}
-	current_download_mode = mode;
-	qcom_scm_set_download_mode(mode, 0);
-	return 0;
-}
-
-static int set_dump_mode(enum qcom_download_mode mode)
-{
-	int ret = 0, temp;
-
-	if (enable_dump) {
-		ret = set_download_mode(mode);
-		if (likely(!ret))
-			dump_mode = qcom_scm_get_download_mode(&temp, 0) ? dump_mode : temp;
-	} else
-		dump_mode = mode;
-
-	if (dump_mode != mode)
-		pr_err("Requested dload mode is not set\n");
-
+	ret = qcom_scm_dload_set(mode, retain);
+	if (!ret)
+		WRITE_ONCE(dload->current_mode, mode);
 	return ret;
 }
 
 int get_dump_mode(void)
 {
-	return dump_mode;
+	return READ_ONCE(dump_mode);
 }
 EXPORT_SYMBOL(get_dump_mode);
 
-static void msm_enable_dump_mode(bool enable)
+static int param_set_download_mode(const char *value, const struct kernel_param *param)
 {
-	if (enable)
-		set_download_mode(dump_mode);
-	else
-		set_download_mode(QCOM_DOWNLOAD_NODUMP);
-}
-
-static void set_download_dest(struct qcom_dload *poweroff,
-			      enum qcom_download_dest dest)
-{
-	if (poweroff->dload_dest_addr)
-		__raw_writel(dest, poweroff->dload_dest_addr);
-}
-static enum qcom_download_dest get_download_dest(struct qcom_dload *poweroff)
-{
-	if (poweroff->dload_dest_addr)
-		return __raw_readl(poweroff->dload_dest_addr);
-	else
-		return QCOM_DOWNLOAD_DEST_UNKNOWN;
-}
-
-static int param_set_download_mode(const char *val,
-		const struct kernel_param *kp)
-{
+	bool enable;
 	int ret;
 
-	/* update enable_dump according to user input */
-	ret = param_set_bool(val, kp);
+	ret = kstrtobool(value, &enable);
 	if (ret)
 		return ret;
-
-	msm_enable_dump_mode(enable_dump);
-	if (!enable_dump)
-		qcom_scm_disable_sdi();
-
-	return 0;
-}
-module_param_call(download_mode, param_set_download_mode, param_get_int,
-			&enable_dump, 0644);
-
-/* interface for exporting attributes */
-struct reset_attribute {
-	struct attribute        attr;
-	ssize_t (*show)(struct kobject *kobj, struct attribute *attr,
-			char *buf);
-	ssize_t (*store)(struct kobject *kobj, struct attribute *attr,
-			const char *buf, size_t count);
-};
-#define to_reset_attr(_attr) \
-	container_of(_attr, struct reset_attribute, attr)
-
-static ssize_t attr_show(struct kobject *kobj, struct attribute *attr,
-				char *buf)
-{
-	struct reset_attribute *reset_attr = to_reset_attr(attr);
-	ssize_t ret = -EIO;
-
-	if (reset_attr->show)
-		ret = reset_attr->show(kobj, attr, buf);
-
+	mutex_lock(&dload_mode_lock);
+	if (active_dload) {
+		ret = set_download_mode(active_dload, enable ? dump_mode : DLOAD_NODUMP, false);
+		if (ret)
+			goto unlock;
+		if (enable)
+			WRITE_ONCE(dump_mode, active_dload->current_mode);
+	}
+	WRITE_ONCE(enable_dump, enable);
+unlock:
+	mutex_unlock(&dload_mode_lock);
+	if (!ret && !enable && qcom_scm_is_available())
+		ret = qcom_scm_sdi_disable();
 	return ret;
 }
 
-static ssize_t attr_store(struct kobject *kobj, struct attribute *attr,
-				const char *buf, size_t count)
+static int param_get_download_mode(char *buffer, const struct kernel_param *param)
 {
-	struct reset_attribute *reset_attr = to_reset_attr(attr);
-	ssize_t ret = -EIO;
-
-	if (reset_attr->store)
-		ret = reset_attr->store(kobj, attr, buf, count);
-
-	return ret;
+	return sysfs_emit(buffer, "%u\n", READ_ONCE(enable_dump));
 }
 
-static const struct sysfs_ops reset_sysfs_ops = {
-	.show	= attr_show,
-	.store	= attr_store,
+static const struct kernel_param_ops download_mode_ops = {
+	.set = param_set_download_mode,
+	.get = param_get_download_mode,
 };
+module_param_cb(download_mode, &download_mode_ops, NULL, 0644);
+MODULE_PARM_DESC(download_mode, "Enable download mode after an unexpected restart");
 
-static struct kobj_type qcom_dload_kobj_type = {
-	.sysfs_ops	= &reset_sysfs_ops,
-};
-
-static ssize_t emmc_dload_show(struct kobject *kobj,
-			       struct attribute *this,
-			       char *buf)
+static ssize_t emmc_dload_show(struct kobject *kobj, struct kobj_attribute *attr, char *buffer)
 {
-	struct qcom_dload *poweroff = to_qcom_dload(kobj);
+	struct qcom_dload *dload = container_of(kobj, struct qcom_dload, kobj);
 
-	if (!poweroff->dload_dest_addr)
+	if (!dload->destination)
 		return -ENODEV;
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			get_download_dest(poweroff) == QCOM_DOWNLOAD_DEST_EMMC);
+	return sysfs_emit(buffer, "%u\n", readl(dload->destination) == DLOAD_DEST_EMMC);
 }
-static ssize_t emmc_dload_store(struct kobject *kobj,
-				struct attribute *this,
-				const char *buf, size_t count)
+
+static ssize_t emmc_dload_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buffer, size_t count)
 {
+	struct qcom_dload *dload = container_of(kobj, struct qcom_dload, kobj);
+	bool enable;
 	int ret;
-	bool enabled;
-	struct qcom_dload *poweroff = to_qcom_dload(kobj);
 
-	if (!poweroff->dload_dest_addr)
+	if (!dload->destination)
 		return -ENODEV;
-
-	ret = kstrtobool(buf, &enabled);
-
-	if (ret < 0)
+	ret = kstrtobool(buffer, &enable);
+	if (ret)
 		return ret;
-
-	if (enabled)
-		set_download_dest(poweroff, QCOM_DOWNLOAD_DEST_EMMC);
-	else
-		set_download_dest(poweroff, QCOM_DOWNLOAD_DEST_QPST);
-
+	writel(enable ? DLOAD_DEST_EMMC : DLOAD_DEST_QPST, dload->destination);
 	return count;
 }
-static struct reset_attribute attr_emmc_dload = __ATTR_RW(emmc_dload);
 
-static ssize_t dload_mode_show(struct kobject *kobj,
-			       struct attribute *this,
-			       char *buf)
+static ssize_t dload_mode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buffer)
 {
-	const char *mode;
+	const char *mode = "unknown";
 
-	switch ((unsigned int)dump_mode) {
-	case QCOM_DOWNLOAD_FULLDUMP:
+	switch (READ_ONCE(dump_mode)) {
+	case DLOAD_FULL:
 		mode = "full";
 		break;
-	case QCOM_DOWNLOAD_MINIDUMP:
+	case DLOAD_MINI:
 		mode = "mini";
 		break;
-	case QCOM_DOWNLOAD_BOTHDUMP:
+	case DLOAD_BOTH:
 		mode = "both";
 		break;
-	default:
-		mode = "unknown";
-		break;
 	}
-	return scnprintf(buf, PAGE_SIZE, "DLOAD dump type: %s\n", mode);
+	return sysfs_emit(buffer, "DLOAD dump type: %s\n", mode);
 }
-static ssize_t dload_mode_store(struct kobject *kobj,
-				struct attribute *this,
-				const char *buf, size_t count)
-{
-	enum qcom_download_mode mode;
 
-	if (sysfs_streq(buf, "full"))
-		mode = QCOM_DOWNLOAD_FULLDUMP;
-	else if (sysfs_streq(buf, "mini"))
-		mode = QCOM_DOWNLOAD_MINIDUMP;
-	else if (sysfs_streq(buf, "both"))
-		mode = QCOM_DOWNLOAD_BOTHDUMP;
-	else {
-		pr_err("Invalid dump mode request...\n");
-		pr_err("Supported dumps: 'full', 'mini', or 'both'\n");
+static ssize_t dload_mode_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buffer, size_t count)
+{
+	struct qcom_dload *dload = container_of(kobj, struct qcom_dload, kobj);
+	u32 mode;
+	int ret = 0;
+
+	if (sysfs_streq(buffer, "full"))
+		mode = DLOAD_FULL;
+	else if (sysfs_streq(buffer, "mini"))
+		mode = DLOAD_MINI;
+	else if (sysfs_streq(buffer, "both"))
+		mode = DLOAD_BOTH;
+	else
 		return -EINVAL;
+
+	mutex_lock(&dload_mode_lock);
+	if (dload->stopping)
+		ret = -ENODEV;
+	else if (enable_dump)
+		ret = set_download_mode(dload, mode, false);
+	if (!ret)
+		WRITE_ONCE(dump_mode, enable_dump ? dload->current_mode : mode);
+	mutex_unlock(&dload_mode_lock);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute emmc_dload_attr = __ATTR_RW(emmc_dload);
+static struct kobj_attribute dload_mode_attr = __ATTR_RW(dload_mode);
+static struct attribute *dload_attrs[] = {
+	&emmc_dload_attr.attr,
+	&dload_mode_attr.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(dload);
+
+static void dload_release(struct kobject *kobj)
+{
+	kfree(container_of(kobj, struct qcom_dload, kobj));
+}
+
+static const struct kobj_type dload_type = {
+	.sysfs_ops = &kobj_sysfs_ops,
+	.default_groups = dload_groups,
+	.release = dload_release,
+};
+
+static void qcom_dload_resume(void)
+{
+	struct qcom_dload *dload = READ_ONCE(active_dload);
+
+	if (dload && !READ_ONCE(dload->stopping))
+		qcom_scm_dload_set(READ_ONCE(enable_dump) ? READ_ONCE(dump_mode) : DLOAD_NODUMP, false);
+}
+
+static struct syscore_ops dload_syscore_ops = { .resume = qcom_dload_resume };
+
+static int qcom_dload_panic(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct qcom_dload *dload = container_of(nb, struct qcom_dload, panic_nb);
+
+	if (!READ_ONCE(dload->stopping)) {
+		WRITE_ONCE(dload->in_panic, true);
+		if (READ_ONCE(enable_dump) && !qcom_scm_dload_set(READ_ONCE(dump_mode), true))
+			WRITE_ONCE(dload->current_mode, READ_ONCE(dump_mode));
 	}
-
-	return set_dump_mode(mode) ? : count;
-}
-static struct reset_attribute attr_dload_mode = __ATTR_RW(dload_mode);
-
-static struct attribute *qcom_dload_attrs[] = {
-	&attr_emmc_dload.attr,
-	&attr_dload_mode.attr,
-	NULL
-};
-static struct attribute_group qcom_dload_attr_group = {
-	.attrs = qcom_dload_attrs,
-};
-
-static void qcom_dload_syscore_resume(void)
-{
-	msm_enable_dump_mode(enable_dump);
+	return NOTIFY_DONE;
 }
 
-static struct syscore_ops qcom_dload_syscore_ops = {
-	.resume = qcom_dload_syscore_resume,
-};
-
-static int qcom_dload_panic(struct notifier_block *this, unsigned long event,
-			      void *ptr)
+static int qcom_dload_reboot(struct notifier_block *nb, unsigned long action, void *data)
 {
-	struct qcom_dload *poweroff = container_of(this, struct qcom_dload,
-						     panic_nb);
-	poweroff->in_panic = true;
-	if (enable_dump)
-		msm_enable_dump_mode(true);
-	return NOTIFY_OK;
-}
+	struct qcom_dload *dload = container_of(nb, struct qcom_dload, reboot_nb);
+	const char *command = data;
+	u32 mode = DLOAD_NODUMP;
+	int ret;
 
-static int qcom_dload_reboot(struct notifier_block *this, unsigned long event,
-			      void *ptr)
-{
-	char *cmd = ptr;
-	struct qcom_dload *poweroff = container_of(this, struct qcom_dload,
-						     reboot_nb);
-
-	/* Clean shutdown, disable dump mode to allow normal restart */
-	if (!poweroff->in_panic)
-		set_download_mode(QCOM_DOWNLOAD_NODUMP);
-
-	if (cmd) {
-		if (!strcmp(cmd, "edl"))
-			set_download_mode(QCOM_DOWNLOAD_EDL);
-		else if (!strcmp(cmd, "qcom_dload"))
-			msm_enable_dump_mode(true);
-		else if (!strcmp(cmd, "rtc"))
-			qcom_scm_custom_reset_type = QCOM_SCM_RST_SHUTDOWN_TO_RTC_MODE;
-		else if (!strcmp(cmd, "twm"))
-			qcom_scm_custom_reset_type = QCOM_SCM_RST_SHUTDOWN_TO_TWM_MODE;
+	mutex_lock(&dload_mode_lock);
+	if (dload->stopping)
+		goto unlock;
+	dload->reset_type = 0;
+	if (READ_ONCE(dload->in_panic) && enable_dump)
+		mode = dump_mode;
+	if (command && action == SYS_RESTART) {
+		if (!strcmp(command, "edl"))
+			mode = DLOAD_EDL;
+		else if (!strcmp(command, "qcom_dload"))
+			mode = dump_mode;
+		else if (!strcmp(command, "rtc"))
+			dload->reset_type = DLOAD_RESET_RTC;
+		else if (!strcmp(command, "twm"))
+			dload->reset_type = DLOAD_RESET_TWM;
 	}
-
-	if (current_download_mode != QCOM_DOWNLOAD_NODUMP)
+	ret = set_download_mode(dload, mode, mode != DLOAD_NODUMP);
+	if (!ret && (mode || dload->reset_type))
 		reboot_mode = REBOOT_WARM;
-
-	return NOTIFY_OK;
+unlock:
+	mutex_unlock(&dload_mode_lock);
+	return NOTIFY_DONE;
 }
 
-static void __iomem *map_prop_mem(const char *propname)
+static int qcom_dload_restart(struct notifier_block *nb, unsigned long action, void *data)
 {
-	struct device_node *np = of_find_compatible_node(NULL, NULL, propname);
-	void __iomem *addr;
+	struct qcom_dload *dload = container_of(nb, struct qcom_dload, restart_nb);
 
-	if (!np) {
-		pr_err("Unable to find DT property: %s\n", propname);
+	if (!READ_ONCE(dload->stopping) &&
+	    (reboot_mode == REBOOT_WARM || READ_ONCE(dload->reset_type)))
+		qcom_scm_system_reset(READ_ONCE(dload->reset_type));
+	return NOTIFY_DONE;
+}
+
+static void __iomem *map_dload_destination(void)
+{
+	struct device_node *node;
+	struct resource resource;
+	void __iomem *mapping = NULL;
+
+	node = of_find_compatible_node(NULL, NULL, "qcom,msm-imem-dload-type");
+	if (!node)
 		return NULL;
-	}
-
-	addr = of_iomap(np, 0);
-	if (!addr)
-		pr_err("Unable to map memory for DT property: %s\n", propname);
-	return addr;
+	if (!of_address_to_resource(node, 0, &resource) && resource_size(&resource) >= sizeof(u32))
+		mapping = of_iomap(node, 0);
+	of_node_put(node);
+	return mapping;
 }
 
 static int qcom_dload_probe(struct platform_device *pdev)
 {
-	struct qcom_dload *poweroff;
-	int ret, temp;
+	struct qcom_dload *dload;
+	unsigned int sleep_flags;
+	int ret;
 
-	poweroff = devm_kzalloc(&pdev->dev, sizeof(*poweroff), GFP_KERNEL);
-	if (!poweroff)
+	dload = kzalloc(sizeof(*dload), GFP_KERNEL);
+	if (!dload)
 		return -ENOMEM;
+	kobject_init(&dload->kobj, &dload_type);
+	ret = qcom_scm_dload_get(&dload->previous_mode);
+	if (ret)
+		goto put_kobject;
+	dload->destination = map_dload_destination();
+	dload->panic_nb.notifier_call = qcom_dload_panic;
+	dload->panic_nb.priority = INT_MAX;
+	dload->reboot_nb.notifier_call = qcom_dload_reboot;
+	dload->reboot_nb.priority = 255;
+	dload->restart_nb.notifier_call = qcom_dload_restart;
+	dload->restart_nb.priority = 255;
+	ret = atomic_notifier_chain_register(&panic_notifier_list, &dload->panic_nb);
+	if (ret)
+		goto unmap;
+	ret = register_reboot_notifier(&dload->reboot_nb);
+	if (ret)
+		goto unregister_panic;
+	ret = register_restart_handler(&dload->restart_nb);
+	if (ret)
+		goto unregister_reboot;
 
-	ret = kobject_init_and_add(&poweroff->kobj, &qcom_dload_kobj_type,
-				   kernel_kobj, "dload");
-	if (ret) {
-		pr_err("%s: Error in creation kobject_add\n", __func__);
-		kobject_put(&poweroff->kobj);
-		return ret;
+	mutex_lock(&dload_mode_lock);
+	if (active_dload)
+		ret = -EBUSY;
+	else {
+		ret = set_download_mode(dload, enable_dump ? dump_mode : DLOAD_NODUMP, false);
+		if (!ret)
+			WRITE_ONCE(active_dload, dload);
 	}
-
-	ret = sysfs_create_group(&poweroff->kobj, &qcom_dload_attr_group);
-	if (ret) {
-		pr_err("%s: Error in creation sysfs_create_group\n", __func__);
-		kobject_del(&poweroff->kobj);
-		return ret;
-	}
-
-	poweroff->dload_dest_addr = map_prop_mem("qcom,msm-imem-dload-type");
-	msm_enable_dump_mode(enable_dump);
-	dump_mode = qcom_scm_get_download_mode(&temp, 0) ? dump_mode : temp;
-	pr_info("%s: Current dump mode: 0x%x\n", __func__, dump_mode);
-
+	mutex_unlock(&dload_mode_lock);
+	if (ret)
+		goto unregister_restart;
 	if (!enable_dump)
-		qcom_scm_disable_sdi();
+		qcom_scm_sdi_disable();
 
-	poweroff->panic_nb.notifier_call = qcom_dload_panic;
-	poweroff->panic_nb.priority = INT_MAX;
-	atomic_notifier_chain_register(&panic_notifier_list,
-				       &poweroff->panic_nb);
-
-	poweroff->reboot_nb.notifier_call = qcom_dload_reboot;
-	poweroff->reboot_nb.priority = 255;
-	register_reboot_notifier(&poweroff->reboot_nb);
-	register_syscore_ops(&qcom_dload_syscore_ops);
-
-	platform_set_drvdata(pdev, poweroff);
-
+	sleep_flags = lock_system_sleep();
+	register_syscore_ops(&dload_syscore_ops);
+	unlock_system_sleep(sleep_flags);
+	ret = kobject_add(&dload->kobj, kernel_kobj, "dload");
+	if (ret)
+		goto unregister_syscore;
+	platform_set_drvdata(pdev, dload);
 	return 0;
+
+unregister_syscore:
+	sleep_flags = lock_system_sleep();
+	unregister_syscore_ops(&dload_syscore_ops);
+	unlock_system_sleep(sleep_flags);
+	mutex_lock(&dload_mode_lock);
+	WRITE_ONCE(dload->stopping, true);
+	WRITE_ONCE(active_dload, NULL);
+	qcom_scm_dload_set(dload->previous_mode, false);
+	mutex_unlock(&dload_mode_lock);
+unregister_restart:
+	unregister_restart_handler(&dload->restart_nb);
+unregister_reboot:
+	unregister_reboot_notifier(&dload->reboot_nb);
+unregister_panic:
+	atomic_notifier_chain_unregister(&panic_notifier_list, &dload->panic_nb);
+unmap:
+	if (dload->destination)
+		iounmap(dload->destination);
+put_kobject:
+	kobject_put(&dload->kobj);
+	return ret;
 }
 
 static void qcom_dload_remove(struct platform_device *pdev)
 {
-	struct qcom_dload *poweroff = platform_get_drvdata(pdev);
+	struct qcom_dload *dload = platform_get_drvdata(pdev);
+	unsigned int sleep_flags;
 
-	atomic_notifier_chain_unregister(&panic_notifier_list,
-					 &poweroff->panic_nb);
-	unregister_reboot_notifier(&poweroff->reboot_nb);
-
-	if (poweroff->dload_dest_addr)
-		iounmap(poweroff->dload_dest_addr);
-
+	mutex_lock(&dload_mode_lock);
+	WRITE_ONCE(dload->stopping, true);
+	WRITE_ONCE(active_dload, NULL);
+	mutex_unlock(&dload_mode_lock);
+	kobject_del(&dload->kobj);
+	sleep_flags = lock_system_sleep();
+	unregister_syscore_ops(&dload_syscore_ops);
+	unlock_system_sleep(sleep_flags);
+	unregister_restart_handler(&dload->restart_nb);
+	unregister_reboot_notifier(&dload->reboot_nb);
+	atomic_notifier_chain_unregister(&panic_notifier_list, &dload->panic_nb);
+	qcom_scm_dload_set(dload->previous_mode, false);
+	if (dload->destination)
+		iounmap(dload->destination);
+	kobject_put(&dload->kobj);
 }
 
-static const struct of_device_id of_qcom_dload_match[] = {
-	{ .compatible = "qcom,dload-mode", },
-	{},
+static const struct of_device_id qcom_dload_match[] = {
+	{ .compatible = "qcom,dload-mode" },
+	{ }
 };
-MODULE_DEVICE_TABLE(of, of_qcom_dload_match);
+MODULE_DEVICE_TABLE(of, qcom_dload_match);
 
 static struct platform_driver qcom_dload_driver = {
-	.probe = qcom_dload_probe,
-	.remove = qcom_dload_remove,
 	.driver = {
 		.name = "qcom-dload-mode",
-		.of_match_table = of_match_ptr(of_qcom_dload_match),
+		.of_match_table = qcom_dload_match,
 	},
+	.probe = qcom_dload_probe,
+	.remove = qcom_dload_remove,
 };
+module_platform_driver(qcom_dload_driver);
 
-static int __init qcom_dload_driver_init(void)
-{
-	return platform_driver_register(&qcom_dload_driver);
-}
-#if IS_MODULE(CONFIG_POWER_RESET_QCOM_DOWNLOAD_MODE)
-module_init(qcom_dload_driver_init);
-#else
-fs_initcall(qcom_dload_driver_init);
-#endif
-
-static void __exit qcom_dload_driver_exit(void)
-{
-	return platform_driver_unregister(&qcom_dload_driver);
-}
-module_exit(qcom_dload_driver_exit);
-
-MODULE_DESCRIPTION("MSM Download Mode Driver");
+MODULE_DESCRIPTION("Qualcomm download and minidump mode control");
 MODULE_LICENSE("GPL v2");
