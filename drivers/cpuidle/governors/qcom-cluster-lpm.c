@@ -64,7 +64,6 @@ static void clusttimer_start(struct lpm_cluster *cluster_gov, uint32_t time_us)
 	uint64_t time_ns = time_us * NSEC_PER_USEC;
 	ktime_t clust_ktime = ns_to_ktime(time_ns);
 
-	timer->function = clusttimer_fn;
 	hrtimer_start(timer, clust_ktime, HRTIMER_MODE_REL_PINNED);
 }
 
@@ -448,7 +447,8 @@ static int lpm_cluster_gov_probe(struct platform_device *pdev)
 	cluster_gov->dev = &pdev->dev;
 	cluster_gov->pred_wakeup = KTIME_MAX;
 	pm_runtime_enable(&pdev->dev);
-	hrtimer_init(&cluster_gov->histtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	hrtimer_setup(&cluster_gov->histtimer, clusttimer_fn, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 	cluster_gov->genpd = pd_to_genpd(cluster_gov->dev->pm_domain);
 	cluster_gov->genpd_nb.notifier_call = cluster_power_cb;
 	cluster_gov->genpd->flags |= GENPD_FLAG_MIN_RESIDENCY;
