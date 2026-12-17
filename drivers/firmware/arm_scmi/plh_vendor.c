@@ -5,7 +5,7 @@
  */
 
 #include <linux/scmi_plh.h>
-#include "common.h"
+#include "protocols.h"
 
 #define SCMI_VENDOR_MSG_MAX_TX_SIZE		(100) /* in bytes */
 #define SCMI_VENDOR_MSG_START			(3)   /* MSG 3-15 can be used for spl purpose */
@@ -37,6 +37,9 @@ static int scmi_plh_init_ipc_freq_tbl(const struct scmi_protocol_handle *ph,
 	struct scmi_xfer *t;
 	int ret, i = 0;
 
+	if (!p_init_args || !init_len)
+		return -EINVAL;
+
 	if (init_len % 2)
 		align_init_len += 1; /* align in multiple of u32 */
 
@@ -61,7 +64,7 @@ static int scmi_plh_init_ipc_freq_tbl(const struct scmi_protocol_handle *ph,
 
 	for (i = 0; i < init_len/2 ; i++) {
 		msg_val = *p_init_args++;
-		msg_val |= ((*p_init_args++) << 16);
+		msg_val |= ((u32)*p_init_args++) << 16;
 		*msg++ = cpu_to_le32(msg_val);
 	}
 
@@ -154,23 +157,29 @@ static const struct scmi_plh_vendor_ops plh_proto_ops = {
 static int scmi_plh_vendor_protocol_init(const struct scmi_protocol_handle *ph)
 {
 	u32 version;
+	int ret;
 
-	ph->xops->version_get(ph, &version);
+	ret = ph->xops->version_get(ph, &version);
+	if (ret)
+		return ret;
 
 	dev_dbg(ph->dev, "PLH version %d.%d\n",
 		PROTOCOL_REV_MAJOR(version), PROTOCOL_REV_MINOR(version));
 
+	/* Legacy message 0x10 is vendor-defined, so version negotiation is unsafe. */
 	return 0;
 }
 
 static const struct scmi_protocol scmi_plh_vendor = {
 	.id = SCMI_PROTOCOL_PLH,
 	.owner = THIS_MODULE,
+	.vendor_id = "Qualcomm",
 	.instance_init = &scmi_plh_vendor_protocol_init,
 	.ops = &plh_proto_ops,
 };
 module_scmi_protocol(scmi_plh_vendor);
 
 MODULE_DESCRIPTION("SCMI plh vendor Protocol");
+MODULE_ALIAS("scmi-protocol-0x81-Qualcomm");
 MODULE_LICENSE("GPL");
 

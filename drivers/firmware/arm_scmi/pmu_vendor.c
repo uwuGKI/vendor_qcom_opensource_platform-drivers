@@ -3,7 +3,7 @@
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
  */
 
-#include "common.h"
+#include "protocols.h"
 #include <linux/scmi_pmu.h>
 
 enum scmi_c1dcvs_protocol_cmd {
@@ -19,10 +19,17 @@ struct pmu_map_msg {
 static int scmi_send_pmu_map(const struct scmi_protocol_handle *ph,
 				     void *buf, u32 msg_id)
 {
-	int ret, j, cpu;
+	int ret, cpu;
 	struct scmi_xfer *t;
 	struct pmu_map_msg *msg;
 	uint8_t *src = buf;
+
+	if (!buf)
+		return -EINVAL;
+	for_each_possible_cpu(cpu) {
+		if (cpu >= MAX_NUM_CPUS)
+			return -E2BIG;
+	}
 
 	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), sizeof(*msg),
 				      &t);
@@ -30,10 +37,10 @@ static int scmi_send_pmu_map(const struct scmi_protocol_handle *ph,
 		return ret;
 
 	msg = t->tx.buf;
+	memset(msg, 0, sizeof(*msg));
 
 	for_each_possible_cpu(cpu)
-		for (j = 0; j < MAX_CPUCP_EVT; j++)
-			msg->hw_cntrs[cpu][j] = *((src + cpu * MAX_CPUCP_EVT) + j);
+		memcpy(msg->hw_cntrs[cpu], src + cpu * MAX_CPUCP_EVT, MAX_CPUCP_EVT);
 
 	ret = ph->xops->do_xfer(ph, t);
 	ph->xops->xfer_put(ph, t);
@@ -47,6 +54,9 @@ static int scmi_send_tunable_pmu(const struct scmi_protocol_handle *ph,
 	struct scmi_xfer *t;
 	unsigned int *msg;
 	unsigned int *src = buf;
+
+	if (!buf)
+		return -EINVAL;
 
 	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), sizeof(*msg),
 				      &t);
@@ -84,22 +94,28 @@ static struct scmi_pmu_vendor_ops pmu_config_ops = {
 static int scmi_pmu_protocol_init(const struct scmi_protocol_handle *ph)
 {
 	u32 version;
+	int ret;
 
-	ph->xops->version_get(ph, &version);
+	ret = ph->xops->version_get(ph, &version);
+	if (ret)
+		return ret;
 
 	dev_dbg(ph->dev, "version %d.%d\n",
 		PROTOCOL_REV_MAJOR(version), PROTOCOL_REV_MINOR(version));
 
+	/* Legacy message 0x10 is vendor-defined, so version negotiation is unsafe. */
 	return 0;
 }
 
 static const struct scmi_protocol scmi_pmu = {
 	.id = SCMI_PMU_PROTOCOL,
 	.owner = THIS_MODULE,
+	.vendor_id = "Qualcomm",
 	.instance_init = &scmi_pmu_protocol_init,
 	.ops = &pmu_config_ops,
 };
 module_scmi_protocol(scmi_pmu);
 
 MODULE_DESCRIPTION("SCMI PMU vendor Protocol");
+MODULE_ALIAS("scmi-protocol-0x86-Qualcomm");
 MODULE_LICENSE("GPL v2");

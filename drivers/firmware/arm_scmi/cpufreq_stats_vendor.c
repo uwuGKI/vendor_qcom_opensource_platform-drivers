@@ -4,7 +4,7 @@
  */
 
 
-#include "common.h"
+#include "protocols.h"
 #include <linux/scmi_cpufreq_stats.h>
 
 #define SCMI_VENDOR_MSG_START    (3)
@@ -21,14 +21,22 @@ static int scmi_get_tunable_cpufreq_stats(const struct scmi_protocol_handle *ph,
 	struct scmi_xfer *t;
 	struct cpufreq_stats_prot_attr *msg;
 
+	if (!buf)
+		return -EINVAL;
+
 	ret = ph->xops->xfer_get_init(ph, msg_id, sizeof(*msg), sizeof(*msg),
 				      &t);
 	if (ret)
 		return ret;
 
+	memset(t->tx.buf, 0, sizeof(*msg));
 	ret = ph->xops->do_xfer(ph, t);
-	if (!ret)
-		memcpy(buf, t->rx.buf, t->rx.len);
+	if (!ret) {
+		if (t->rx.len != sizeof(*msg))
+			ret = -EMSGSIZE;
+		else
+			memcpy(buf, t->rx.buf, sizeof(*msg));
+	}
 	ph->xops->xfer_put(ph, t);
 	return ret;
 }
@@ -80,16 +88,19 @@ static int scmi_cpufreq_stats_protocol_init(const struct scmi_protocol_handle *p
 	dev_dbg(ph->dev, "cpufreq stats version %d.%d\n",
 		PROTOCOL_REV_MAJOR(version), PROTOCOL_REV_MINOR(version));
 
+	/* Legacy message 0x10 is vendor-defined, so version negotiation is unsafe. */
 	return 0;
 }
 
 static const struct scmi_protocol scmi_cpufreq_stats = {
 	.id = SCMI_CPUFREQ_STATS_PROTOCOL,
 	.owner = THIS_MODULE,
+	.vendor_id = "Qualcomm",
 	.instance_init = &scmi_cpufreq_stats_protocol_init,
 	.ops = &cpufreq_stats_config_ops,
 };
 module_scmi_protocol(scmi_cpufreq_stats);
 
 MODULE_DESCRIPTION("SCMI CPUFREQ_STATS vendor Protocol");
+MODULE_ALIAS("scmi-protocol-0x84-Qualcomm");
 MODULE_LICENSE("GPL v2");
