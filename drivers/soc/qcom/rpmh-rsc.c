@@ -1634,7 +1634,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	rpmh_standalone = cmd_db_is_standalone();
+	rpmh_standalone = false;
 	if (rpmh_standalone)
 		dev_info(&pdev->dev, "RPMH is running in standalone mode.\n");
 
