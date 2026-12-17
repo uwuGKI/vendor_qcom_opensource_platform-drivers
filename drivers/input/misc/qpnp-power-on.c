@@ -2612,3 +2612,5 @@ module_exit(qpnp_pon_exit);
 
 MODULE_DESCRIPTION("QPNP PMIC Power-on driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

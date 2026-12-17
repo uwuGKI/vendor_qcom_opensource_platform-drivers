@@ -302,3 +302,5 @@ module_exit(cdsp_loader_exit);
 
 MODULE_DESCRIPTION("CDSP Loader module");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

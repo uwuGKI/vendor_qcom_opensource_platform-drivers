@@ -836,3 +836,5 @@ module_platform_driver(qcom_va_md_driver);
 
 MODULE_DESCRIPTION("Qcom VA Minidump Driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

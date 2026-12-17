@@ -182,3 +182,5 @@ module_exit(panel_event_notifier_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Panel event notifier");
+
+MODULE_IMPORT_NS("DMA_BUF");

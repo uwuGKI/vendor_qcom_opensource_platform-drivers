@@ -571,3 +571,5 @@ module_i2c_driver(max31760_i2c_driver);
 MODULE_DEVICE_TABLE(i2c, max31760_i2c_table);
 MODULE_DESCRIPTION("Maxim 31760 Fan Controller");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

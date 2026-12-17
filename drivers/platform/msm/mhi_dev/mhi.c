@@ -5380,3 +5380,5 @@ module_exit(mhi_dev_exit);
 
 MODULE_DESCRIPTION("MHI device driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

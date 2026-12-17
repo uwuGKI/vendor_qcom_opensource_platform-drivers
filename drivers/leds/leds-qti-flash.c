@@ -2444,3 +2444,5 @@ module_platform_driver(qti_flash_led_driver);
 
 MODULE_DESCRIPTION("QTI Flash LED driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

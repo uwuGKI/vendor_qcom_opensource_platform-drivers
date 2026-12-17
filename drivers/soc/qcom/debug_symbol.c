@@ -225,3 +225,5 @@ arch_initcall(debug_symbol_init);
 
 MODULE_DESCRIPTION("QCOM Debug Symbol driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

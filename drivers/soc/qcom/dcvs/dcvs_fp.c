@@ -249,3 +249,5 @@ module_exit(qcom_dcvs_fp_exit);
 
 MODULE_DESCRIPTION("QCOM DCVS FP Driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

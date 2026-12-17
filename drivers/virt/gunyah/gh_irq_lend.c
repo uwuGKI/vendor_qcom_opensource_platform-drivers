@@ -453,3 +453,5 @@ module_exit(gh_irq_lend_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Gunyah IRQ Lending Library");
+
+MODULE_IMPORT_NS("DMA_BUF");

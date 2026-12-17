@@ -1426,3 +1426,5 @@ module_i2c_driver(wcd_usbss_i2c_driver);
 
 MODULE_DESCRIPTION("WCD USBSS I2C driver");
 MODULE_LICENSE("GPL");
+
+MODULE_IMPORT_NS("DMA_BUF");

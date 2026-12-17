@@ -1930,3 +1930,5 @@ module_platform_driver(adc5_gen3_driver);
 MODULE_ALIAS("platform:qcom-spmi-adc5-gen3");
 MODULE_DESCRIPTION("Qualcomm Technologies Inc. PMIC5 Gen3 ADC driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

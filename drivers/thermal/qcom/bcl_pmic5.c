@@ -1180,3 +1180,5 @@ static struct platform_driver bcl_driver = {
 
 module_platform_driver(bcl_driver);
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

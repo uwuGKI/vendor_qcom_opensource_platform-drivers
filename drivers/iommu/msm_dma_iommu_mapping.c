@@ -478,3 +478,5 @@ void msm_dma_buf_freed(void *buffer)
 EXPORT_SYMBOL(msm_dma_buf_freed);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

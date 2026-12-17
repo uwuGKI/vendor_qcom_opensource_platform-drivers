@@ -109,3 +109,5 @@ EXPORT_SYMBOL(thermal_minidump_unregister);
 
 MODULE_DESCRIPTION("Qualcomm Technologies Inc. Thermal minidump driver");
 MODULE_LICENSE("GPL");
+
+MODULE_IMPORT_NS("DMA_BUF");

@@ -710,3 +710,5 @@ module_exit(gh_dbl_exit);
 
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Gunyah Doorbell Driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

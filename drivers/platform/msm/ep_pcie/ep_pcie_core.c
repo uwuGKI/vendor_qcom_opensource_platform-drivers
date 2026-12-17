@@ -4787,3 +4787,5 @@ subsys_initcall(ep_pcie_init);
 module_exit(ep_pcie_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("MSM PCIe Endpoint Driver");
+
+MODULE_IMPORT_NS("DMA_BUF");

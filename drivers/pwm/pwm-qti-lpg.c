@@ -2170,3 +2170,5 @@ module_platform_driver(qpnp_lpg_driver);
 MODULE_DESCRIPTION("QTI LPG driver");
 MODULE_LICENSE("GPL v2");
 MODULE_ALIAS("pwm:pwm-lpg");
+
+MODULE_IMPORT_NS("DMA_BUF");

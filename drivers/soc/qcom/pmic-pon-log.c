@@ -752,3 +752,5 @@ module_platform_driver(pmic_pon_log_driver);
 
 MODULE_DESCRIPTION("QTI PMIC PON log driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

@@ -1493,3 +1493,5 @@ module_exit(mhi_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("MHI Host Interface");
+
+MODULE_IMPORT_NS("DMA_BUF");

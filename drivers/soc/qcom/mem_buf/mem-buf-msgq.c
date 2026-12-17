@@ -516,3 +516,5 @@ void mem_buf_msgq_unregister(void *mem_buf_msgq_hdl)
 EXPORT_SYMBOL(mem_buf_msgq_unregister);
 
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");

@@ -428,3 +428,5 @@ module_platform_driver(qpnp_vibrator_ldo_driver);
 
 MODULE_DESCRIPTION("QPNP Vibrator-LDO driver");
 MODULE_LICENSE("GPL v2");
+
+MODULE_IMPORT_NS("DMA_BUF");
