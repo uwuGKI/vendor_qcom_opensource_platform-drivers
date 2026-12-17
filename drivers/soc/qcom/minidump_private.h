@@ -103,6 +103,7 @@ struct md_elfhdr {
 
 struct md_ops {
 	int	(*init_md_table)(void);
+	void	(*cleanup_md_table)(void);
 	int	(*add_pending_entry)(struct list_head *pending_list);
 	void	(*reg_kelfhdr_entry)(unsigned int elfh_size);
 	elf_addr_t	(*get_md_table)(void);
