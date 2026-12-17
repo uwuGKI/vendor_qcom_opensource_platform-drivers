@@ -480,7 +480,7 @@ static int gdsc_disable(struct regulator_dev *rdev)
 		 * checking it's enable count, so it won't get disabled while in the
 		 * middle of GDSC operations
 		 */
-		if (ww_mutex_trylock(&parent_rdev->mutex))
+		if (ww_mutex_trylock(&parent_rdev->mutex, NULL))
 			lock = true;
 
 		if (!parent_rdev->use_count) {
@@ -641,7 +641,7 @@ static int gdsc_set_mode(struct regulator_dev *rdev, unsigned int mode)
 		 * of the GDSC control register for GDSCs whose register access
 		 * is gated by the parent supply enable state in hardware.
 		 */
-		if (ww_mutex_trylock(&parent_rdev->mutex))
+		if (ww_mutex_trylock(&parent_rdev->mutex, NULL))
 			lock = true;
 
 		if (!parent_rdev->use_count) {
@@ -1282,7 +1282,6 @@ static struct platform_driver gdsc_driver = {
 	.driver = {
 		.name = "gdsc",
 		.of_match_table = gdsc_match_table,
-		.sync_state = regulator_proxy_consumer_sync_state,
 	},
 };
 
