@@ -2534,4 +2534,7 @@ module_exit(kalama_pinctrl_exit);
 MODULE_DESCRIPTION("QTI kalama pinctrl driver");
 MODULE_LICENSE("GPL v2");
 MODULE_DEVICE_TABLE(of, kalama_pinctrl_of_match);
+#ifndef KALAMA_TLMM_USES_PDC
+/* Guest device trees route TLMM through qcom,tlmm-vm-irq. */
 MODULE_SOFTDEP("pre: qcom_tlmm_vm_irqchip");
+#endif
