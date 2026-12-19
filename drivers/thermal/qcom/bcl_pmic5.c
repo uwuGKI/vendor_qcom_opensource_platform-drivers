@@ -22,7 +22,6 @@
 #include <linux/slab.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/ipc_logging.h>
-#include "thermal_zone_internal.h"
 #ifdef OPLUS_FEATURE_CHG_BASIC
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
@@ -142,7 +141,6 @@ struct bcl_peripheral_data {
 	bool			irq_enabled;
 	bool			irq_freed;
 	enum bcl_dev_type	type;
-	struct thermal_zone_of_device_ops ops;
 	struct thermal_zone_device *tz_dev;
 	struct bcl_device	*dev;
 };
@@ -292,13 +290,13 @@ static int8_t convert_ibat_to_ccm_val(int ibat)
 	return val;
 }
 
-static int bcl_set_ibat(void *data, int low, int high)
+static int bcl_set_ibat(struct thermal_zone_device *tz, int low, int high)
 {
 	int ret = 0, ibat_ua, thresh_value;
 	int8_t val = 0;
 	int16_t addr;
 	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)data;
+		thermal_zone_device_priv(tz);
 
 	mutex_lock(&bat_data->state_trans_lock);
 	thresh_value = high;
@@ -501,18 +499,10 @@ static struct thermal_zone_params vbat_tzp = {
 };
 
 
-static int bcl_tz_change_mode(void *data, enum thermal_device_mode mode)
+static int bcl_get_trend(struct thermal_zone_device *tz, const struct thermal_trip *trip, enum thermal_trend *trend)
 {
 	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)data;
-
-	return qti_tz_change_mode(bat_data->tz_dev, mode);
-}
-
-static int bcl_get_trend(void *data, int trip, enum thermal_trend *trend)
-{
-	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)data;
+		thermal_zone_device_priv(tz);
 
 	mutex_lock(&bat_data->state_trans_lock);
 	if (!bat_data->last_val)
@@ -524,10 +514,10 @@ static int bcl_get_trend(void *data, int trip, enum thermal_trend *trend)
 	return 0;
 }
 
-static int bcl_set_lbat(void *data, int low, int high)
+static int bcl_set_lbat(struct thermal_zone_device *tz, int low, int high)
 {
 	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)data;
+		thermal_zone_device_priv(tz);
 
 	if (bat_data->irq_freed)
 		return 0;
@@ -557,13 +547,13 @@ static int bcl_set_lbat(void *data, int low, int high)
 	return 0;
 }
 
-static int bcl_read_lbat(void *data, int *adc_value)
+static int bcl_read_lbat(struct thermal_zone_device *tz, int *adc_value)
 {
 	int ret = 0;
 	int ibat = 0, vbat = 0;
 	unsigned int val = 0;
 	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)data;
+		thermal_zone_device_priv(tz);
 	struct bcl_device *bcl_perph = bat_data->dev;
 
 	*adc_value = val;
@@ -888,6 +878,22 @@ static void bcl_probe_vbat(struct platform_device *pdev,
 	bcl_vbat_init(pdev, BCL_VBAT_LVL0, bcl_perph);
 }
 
+static int bcl_ibat_get_temp(struct thermal_zone_device *tz, int *value)
+{
+	return bcl_read_ibat(thermal_zone_device_priv(tz), value);
+}
+
+static const struct thermal_zone_device_ops bcl_ibat_ops = {
+	.get_temp = bcl_ibat_get_temp,
+	.set_trips = bcl_set_ibat,
+};
+
+static const struct thermal_zone_device_ops bcl_lbat_ops = {
+	.get_temp = bcl_read_lbat,
+	.set_trips = bcl_set_lbat,
+	.get_trend = bcl_get_trend,
+};
+
 static void bcl_ibat_init(struct platform_device *pdev,
 			enum bcl_dev_type type, struct bcl_device *bcl_perph)
 {
@@ -898,10 +904,8 @@ static void bcl_ibat_init(struct platform_device *pdev,
 	ibat->dev = bcl_perph;
 	ibat->irq_num = 0;
 	ibat->irq_enabled = false;
-	ibat->ops.get_temp = bcl_read_ibat;
-	ibat->ops.set_trips = bcl_set_ibat;
-	ibat->tz_dev = thermal_zone_of_sensor_register(&pdev->dev,
-				type, ibat, &ibat->ops);
+	ibat->tz_dev = devm_thermal_of_zone_register(&pdev->dev,
+				type, ibat, &bcl_ibat_ops);
 	if (IS_ERR(ibat->tz_dev)) {
 		pr_debug("ibat:[%s] register failed. err:%ld\n",
 				bcl_int_names[type],
@@ -980,13 +984,9 @@ static void bcl_lvl_init(struct platform_device *pdev,
 	if (lbat->irq_num <= 0)
 		return;
 
-	lbat->ops.get_temp = bcl_read_lbat;
-	lbat->ops.set_trips = bcl_set_lbat;
-	lbat->ops.get_trend = bcl_get_trend;
-	lbat->ops.change_mode = bcl_tz_change_mode;
 
-	lbat->tz_dev = thermal_zone_of_sensor_register(&pdev->dev,
-				type, lbat, &lbat->ops);
+	lbat->tz_dev = devm_thermal_of_zone_register(&pdev->dev,
+				type, lbat, &bcl_lbat_ops);
 	if (IS_ERR(lbat->tz_dev)) {
 		pr_debug("lbat:[%s] register failed. err:%ld\n",
 				bcl_int_names[type],
@@ -1050,7 +1050,7 @@ static void bcl_remove(struct platform_device *pdev)
 	for (; i < BCL_TYPE_MAX; i++) {
 		if (!bcl_perph->param[i].tz_dev)
 			continue;
-		thermal_zone_of_sensor_unregister(&pdev->dev,
+		devm_thermal_of_zone_unregister(&pdev->dev,
 				bcl_perph->param[i].tz_dev);
 	}
 

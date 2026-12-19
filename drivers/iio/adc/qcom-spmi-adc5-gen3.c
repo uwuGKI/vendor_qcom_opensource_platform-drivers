@@ -1,4 +1,3 @@
-#include <thermal_zone_internal.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
@@ -817,10 +816,10 @@ static const struct iio_info adc5_gen3_info = {
 };
 
 /* Used by thermal clients to read ADC channel temperature */
-int adc_tm_gen3_get_temp(void *data, int *temp)
+static int adc_tm_gen3_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	int ret = 0;
-	struct adc5_channel_prop *prop = data;
+	struct adc5_channel_prop *prop = thermal_zone_device_priv(tz);
 	struct adc5_chip *adc;
 	u16 adc_code_volt;
 
@@ -913,10 +912,10 @@ static int adc_tm5_gen3_configure(struct adc5_channel_prop *prop)
 	return adc5_write(adc, prop->sdam_index, ADC5_GEN3_CONV_REQ, &conv_req, 1);
 }
 
-static int adc_tm5_gen3_set_trip_temp(void *data,
+static int adc_tm5_gen3_set_trip_temp(struct thermal_zone_device *tz,
 					int low_temp, int high_temp)
 {
-	struct adc5_channel_prop *prop = data;
+	struct adc5_channel_prop *prop = thermal_zone_device_priv(tz);
 	struct adc5_chip *adc;
 	struct adc_tm_config tm_config;
 	int ret;
@@ -1315,12 +1314,12 @@ fail:
 }
 EXPORT_SYMBOL(adc_tm_disable_chan_meas_gen3);
 
-static struct thermal_zone_of_device_ops adc_tm_ops = {
+static const struct thermal_zone_device_ops adc_tm_ops = {
 	.get_temp = adc_tm_gen3_get_temp,
 	.set_trips = adc_tm5_gen3_set_trip_temp,
 };
 
-static struct thermal_zone_of_device_ops adc_tm_ops_iio = {
+static const struct thermal_zone_device_ops adc_tm_ops_iio = {
 	.get_temp = adc_tm_gen3_get_temp,
 };
 
@@ -1336,12 +1335,12 @@ static int adc_tm_register_tzd(struct adc5_chip *adc)
 		case ADC_TM_NONE:
 			continue;
 		case ADC_TM:
-			tzd = devm_thermal_zone_of_sensor_register(
+			tzd = devm_thermal_of_zone_register(
 				adc->dev, channel,
 				&adc->chan_props[i], &adc_tm_ops);
 			break;
 		case ADC_TM_IIO:
-			tzd = devm_thermal_zone_of_sensor_register(
+			tzd = devm_thermal_of_zone_register(
 				adc->dev, channel,
 				&adc->chan_props[i], &adc_tm_ops_iio);
 			break;

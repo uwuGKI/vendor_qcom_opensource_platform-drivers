@@ -16,7 +16,6 @@
 #include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/thermal.h>
-#include "thermal_zone_internal.h"
 
 #define BCL_DRIVER_NAME       "bcl_soc_peripheral"
 
@@ -29,25 +28,11 @@ struct bcl_device {
 	struct mutex				state_trans_lock;
 	bool					irq_enabled;
 	struct thermal_zone_device		*tz_dev;
-	struct thermal_zone_of_device_ops	ops;
 };
 
 static struct bcl_device *bcl_perph;
 
-static int bcl_soc_tz_change_mode(void *data, enum thermal_device_mode mode)
-{
-	struct bcl_device *bcl_perph = data;
-
-	return qti_tz_change_mode(bcl_perph->tz_dev, mode);
-}
-
-static int bcl_soc_get_trend(void *data, int trip, enum thermal_trend *trend)
-{
-	(void)data; (void)trip; (void)trend;
-	return -EINVAL;
-}
-
-static int bcl_set_soc(void *data, int low, int high)
+static int bcl_set_soc(struct thermal_zone_device *tz, int low, int high)
 {
 	if (high == bcl_perph->trip_temp)
 		return 0;
@@ -129,12 +114,22 @@ static int battery_supply_callback(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+static int bcl_soc_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	return bcl_read_soc(NULL, temp);
+}
+
+static const struct thermal_zone_device_ops bcl_soc_ops = {
+	.get_temp = bcl_soc_get_temp,
+	.set_trips = bcl_set_soc,
+};
+
 static void bcl_soc_remove(struct platform_device *pdev)
 {
 	power_supply_unreg_notifier(&bcl_perph->psy_nb);
 	flush_work(&bcl_perph->soc_eval_work);
 	if (bcl_perph->tz_dev)
-		thermal_zone_of_sensor_unregister(&pdev->dev,
+		devm_thermal_of_zone_unregister(&pdev->dev,
 				bcl_perph->tz_dev);
 
 	return;
@@ -150,10 +145,6 @@ static int bcl_soc_probe(struct platform_device *pdev)
 
 	mutex_init(&bcl_perph->state_trans_lock);
 	bcl_perph->dev = &pdev->dev;
-	bcl_perph->ops.get_temp = bcl_read_soc;
-	bcl_perph->ops.set_trips = bcl_set_soc;
-	bcl_perph->ops.get_trend = bcl_soc_get_trend;
-	bcl_perph->ops.change_mode = bcl_soc_tz_change_mode;
 	INIT_WORK(&bcl_perph->soc_eval_work, bcl_evaluate_soc);
 	bcl_perph->psy_nb.notifier_call = battery_supply_callback;
 	ret = power_supply_reg_notifier(&bcl_perph->psy_nb);
@@ -163,8 +154,8 @@ static int bcl_soc_probe(struct platform_device *pdev)
 		ret = -EPROBE_DEFER;
 		goto bcl_soc_probe_exit;
 	}
-	bcl_perph->tz_dev = thermal_zone_of_sensor_register(&pdev->dev,
-				0, bcl_perph, &bcl_perph->ops);
+	bcl_perph->tz_dev = devm_thermal_of_zone_register(&pdev->dev,
+				0, bcl_perph, &bcl_soc_ops);
 	if (IS_ERR(bcl_perph->tz_dev)) {
 		pr_err("soc TZ register failed. err:%ld\n",
 				PTR_ERR(bcl_perph->tz_dev));
