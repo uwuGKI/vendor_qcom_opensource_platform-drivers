@@ -101,7 +101,6 @@ static inline int qcom_scm_assign_mem_regions(
 }
 
 /* Legacy SCM operations without a native equivalent */
-static inline int qcom_scm_assign_dump_table_region(bool a, phys_addr_t p, size_t s) { (void)a; (void)p; (void)s; return 0; }
 static inline int qcom_scm_mem_protect_sd_ctrl(u32 d, phys_addr_t a, u64 s, u32 v)
 { (void)d; (void)a; (void)s; (void)v; return 0; }
 static inline int qcom_scm_smmu_notify_secure_lut(u64 dev_id, bool secure)

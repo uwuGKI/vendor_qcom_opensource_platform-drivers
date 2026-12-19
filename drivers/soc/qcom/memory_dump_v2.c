@@ -11,7 +11,6 @@
 #include <linux/export.h>
 #include <linux/err.h>
 #include <linux/of.h>
-#include <linux/of_address.h>
 #include <soc/qcom/minidump.h>
 #include <soc/qcom/memory_dump.h>
 #include <linux/qtee_shmbridge.h>
@@ -20,11 +19,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/of_reserved_mem.h>
-#include <linux/qcom_scm.h>
 
 #define MSM_DUMP_TABLE_VERSION		MSM_DUMP_MAKE_VERSION(2, 0)
-
-#define SCM_CMD_DEBUG_LAR_UNLOCK	0x4
 
 #define CPUSS_REGDUMP			0xEF
 #define SPR_DUMP_CPU0			0x1F0
@@ -914,38 +910,6 @@ int msm_dump_data_register_nominidump(enum msm_dump_table_ids id,
 }
 EXPORT_SYMBOL(msm_dump_data_register_nominidump);
 
-#define MSM_DUMP_TOTAL_SIZE_OFFSET	0x724
-static int init_memdump_imem_area(size_t size)
-{
-	struct device_node *np;
-	void __iomem *imem_base;
-
-	np = of_find_compatible_node(NULL, NULL,
-				     "qcom,msm-imem-mem_dump_table");
-	if (!np) {
-		pr_err("mem dump base table DT node does not exist\n");
-		return -ENODEV;
-	}
-
-	imem_base = of_iomap(np, 0);
-	if (!imem_base) {
-		pr_err("mem dump base table imem offset mapping failed\n");
-		return -ENOMEM;
-	}
-
-	memcpy_toio(imem_base, &memdump.table_phys,
-			sizeof(memdump.table_phys));
-	memcpy_toio(imem_base + MSM_DUMP_TOTAL_SIZE_OFFSET,
-			&size, sizeof(size_t));
-
-	/* Ensure write to imem_base is complete before unmapping */
-	mb();
-	pr_info("MSM Memory Dump base table set up in IMEM\n");
-
-	iounmap(imem_base);
-	return 0;
-}
-
 static int init_memory_dump(void *dump_vaddr, phys_addr_t phys_addr)
 {
 	struct msm_dump_table *table;
@@ -1114,15 +1078,6 @@ static int mem_dump_alloc(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Memory Dump table set up is failed\n");
 		qtee_shmbridge_deregister(shm_bridge_handle);
 		return ret;
-	}
-
-	ret = qcom_scm_assign_dump_table_region(1, phys_addr, total_size);
-	if (ret) {
-		ret = init_memdump_imem_area(total_size);
-		if (ret) {
-			qtee_shmbridge_deregister(shm_bridge_handle);
-			return ret;
-		}
 	}
 
 	mini_dump_vaddr = dump_vaddr;
