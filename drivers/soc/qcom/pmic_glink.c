@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"PMIC_GLINK: %s: " fmt, __func__
 
+#include <linux/of.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -22,7 +23,6 @@
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
-#define trace_rproc_qcom_event(...) do {} while (0)
 
 #define NUM_LOG_PAGES		10
 
@@ -156,14 +156,12 @@ static int pmic_glink_ssr_notifier_cb(struct notifier_block *nb,
 
 	switch (code) {
 	case QCOM_SSR_BEFORE_SHUTDOWN:
-		trace_rproc_qcom_event(pgdev->subsys_name,
-				"QCOM_SSR_BEFORE_SHUTDOWN", "pmic_glink_ssr_notifier-enter");
+		dev_dbg(pgdev->dev, "%s: QCOM_SSR_BEFORE_SHUTDOWN (pmic_glink_ssr_notifier-enter)\n", pgdev->subsys_name);
 		atomic_set(&pgdev->prev_state, code);
 		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
-		trace_rproc_qcom_event(pgdev->subsys_name,
-				"QCOM_SSR_AFTER_POWERUP", "pmic_glink_ssr_notifier-enter");
+		dev_dbg(pgdev->dev, "%s: QCOM_SSR_AFTER_POWERUP (pmic_glink_ssr_notifier-enter)\n", pgdev->subsys_name);
 		/*
 		 * Do not notify PMIC Glink clients here but rather from
 		 * pmic_glink_init_work which will be run only after rpmsg
@@ -174,7 +172,7 @@ static int pmic_glink_ssr_notifier_cb(struct notifier_block *nb,
 		break;
 	}
 
-	trace_rproc_qcom_event(pgdev->subsys_name, "pmic_glink_ssr_notifier", "exit");
+	dev_dbg(pgdev->dev, "%s: pmic_glink_ssr_notifier (exit)\n", pgdev->subsys_name);
 	return NOTIFY_DONE;
 }
 
