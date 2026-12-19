@@ -6,8 +6,7 @@
 #include <linux/rpmsg.h>
 #include <linux/of.h>
 #include <linux/module.h>
-#include <trace/events/fastrpc.h>
-#include <trace/events/rproc_qcom.h>
+#include "trace-fastrpc.h"
 #include "adsprpc_shared.h"
 
 struct frpc_transport_session_control {
@@ -257,7 +256,7 @@ static struct rpmsg_driver fastrpc_rpmsg_client = {
 void fastrpc_rproc_trace_events(const char *name, const char *event,
 				const char *subevent)
 {
-	trace_rproc_qcom_event(name, event, subevent);
+	pr_debug("%s: %s (%s)\n", name, event, subevent);
 }
 
 inline void fastrpc_transport_session_init(int cid, char *subsys)

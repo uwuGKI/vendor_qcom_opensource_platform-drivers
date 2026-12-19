@@ -68,7 +68,8 @@
 #endif
 
 #define CREATE_TRACE_POINTS
-#include <trace/events/fastrpc.h>
+#define CREATE_TRACE_POINTS
+#include "trace-fastrpc.h"
 #include <soc/qcom/socinfo.h>
 #define socinfo_get_part_info(p) (0)
 #define qcom_scm_qseecom_call(cmd, desc, retry) (-EOPNOTSUPP)
