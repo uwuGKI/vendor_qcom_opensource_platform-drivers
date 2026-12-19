@@ -37,7 +37,6 @@
 #include <linux/scmi_protocol.h>
 #include <linux/scmi_memlat.h>
 #include "memlat.h"
-#define CREATE_TRACE_POINTS
 #include "trace-dcvs.h"
 
 #define MAX_MEMLAT_GRPS	NUM_DCVS_HW_TYPES
