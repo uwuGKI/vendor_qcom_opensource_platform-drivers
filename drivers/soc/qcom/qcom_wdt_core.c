@@ -19,7 +19,6 @@
 #include <linux/wait.h>
 #include <linux/reboot.h>
 #include <linux/panic_notifier.h>
-#include <linux/qcom_scm.h>
 #include <soc/qcom/minidump.h>
 #include <soc/qcom/watchdog.h>
 #include <linux/cpumask.h>
@@ -506,12 +505,6 @@ static ssize_t qcom_wdt_disable_set(struct device *dev,
 			dev_err(wdog_dd->dev, "MSM Apps Watchdog already disabled\n");
 			mutex_unlock(&wdog_dd->disable_lock);
 			return count;
-		}
-		ret = qcom_scm_sec_wdog_deactivate();
-		if (ret) {
-			dev_err(wdog_dd->dev,
-				"Failed to deactivate secure wdog, ret = %d\n",
-				 ret);
 		}
 		qcom_wdt_disable(wdog_dd);
 		mutex_unlock(&wdog_dd->disable_lock);
