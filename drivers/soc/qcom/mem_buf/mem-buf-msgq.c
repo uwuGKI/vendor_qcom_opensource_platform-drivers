@@ -14,7 +14,17 @@
 #include <linux/slab.h>
 
 #include "mem-buf-msgq.h"
+#define CREATE_TRACE_POINTS
 #include "trace-mem-buf.h"
+
+EXPORT_TRACEPOINT_SYMBOL_GPL(receive_alloc_req);
+EXPORT_TRACEPOINT_SYMBOL_GPL(send_alloc_resp_msg);
+EXPORT_TRACEPOINT_SYMBOL_GPL(receive_relinquish_msg);
+EXPORT_TRACEPOINT_SYMBOL_GPL(send_relinquish_resp_msg);
+EXPORT_TRACEPOINT_SYMBOL_GPL(receive_alloc_resp_msg);
+EXPORT_TRACEPOINT_SYMBOL_GPL(send_relinquish_msg);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mem_buf_alloc_info);
+EXPORT_TRACEPOINT_SYMBOL_GPL(map_mem_s2);
 
 #define MEM_BUF_TIMEOUT_MS 3500
 

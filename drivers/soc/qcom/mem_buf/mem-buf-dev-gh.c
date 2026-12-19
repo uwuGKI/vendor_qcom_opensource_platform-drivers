@@ -13,7 +13,6 @@
 #include "mem-buf-dev.h"
 #include "mem-buf-ids.h"
 
-#define CREATE_TRACE_POINTS
 #include "trace-mem-buf.h"
 
 struct gh_acl_desc *mem_buf_vmid_perm_list_to_gh_acl(int *vmids, int *perms,
