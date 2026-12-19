@@ -5520,10 +5520,12 @@ int fastrpc_internal_mmap(struct fastrpc_file *fl,
 		err = -EHOSTDOWN;
 		return err;
 	}
+	if (ud->flags == ADSP_MMAP_ADD_PAGES_LLC)
+		return -EOPNOTSUPP;
+
 	mutex_lock(&fl->internal_map_mutex);
 	/* Pages for unsigned PD's user-heap should be allocated in userspace */
-	if (((ud->flags == ADSP_MMAP_ADD_PAGES) ||
-	    (ud->flags == ADSP_MMAP_ADD_PAGES_LLC)) && !fl->is_unsigned_pd) {
+	if (ud->flags == ADSP_MMAP_ADD_PAGES && !fl->is_unsigned_pd) {
 		if (ud->vaddrin) {
 			err = -EINVAL;
 			ADSPRPC_ERR(
@@ -5531,8 +5533,6 @@ int fastrpc_internal_mmap(struct fastrpc_file *fl,
 			goto bail;
 		}
 		dma_attr = DMA_ATTR_DELAYED_UNMAP | DMA_ATTR_NO_KERNEL_MAPPING;
-		if (ud->flags == ADSP_MMAP_ADD_PAGES_LLC)
-			dma_attr |= DMA_ATTR_SYS_CACHE_ONLY;
 		err = fastrpc_buf_alloc(fl, ud->size, dma_attr, ud->flags,
 						USERHEAP_BUF, &rbuf);
 		if (err)

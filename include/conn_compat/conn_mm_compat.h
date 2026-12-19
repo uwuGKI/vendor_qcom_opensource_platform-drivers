@@ -25,14 +25,6 @@
 #define PIN_CONFIG_OUTPUT PIN_CONFIG_LEVEL
 #endif
 
-#ifndef DMA_ATTR_SYS_CACHE_ONLY
-#define DMA_ATTR_SYS_CACHE_ONLY 0UL
-#endif
-
-#ifndef DMA_ATTR_IOMMU_USE_UPSTREAM_HINT
-#define DMA_ATTR_IOMMU_USE_UPSTREAM_HINT 0UL
-#endif
-
 #ifndef netif_rx_ni
 #define netif_rx_ni netif_rx
 #endif
