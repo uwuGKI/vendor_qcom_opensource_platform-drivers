@@ -106,12 +106,6 @@ static inline int qcom_scm_mem_protect_sd_ctrl(u32 d, phys_addr_t a, u64 s, u32 
 { (void)d; (void)a; (void)s; (void)v; return 0; }
 static inline int qcom_scm_smmu_notify_secure_lut(u64 dev_id, bool secure)
 { (void)dev_id; (void)secure; return 0; }
-static inline int qcom_scm_get_tz_log_feat_id(u64 *v) { if (v) *v = 0; return -EOPNOTSUPP; }
-static inline int qcom_scm_get_tz_feat_id_version(u64 f, u64 *v) { (void)f; if (v) *v = 0; return -EOPNOTSUPP; }
-static inline int qcom_scm_register_qsee_log_buf(phys_addr_t b, size_t l) { (void)b; (void)l; return -EOPNOTSUPP; }
-static inline int qcom_scm_query_encrypted_log_feature(u64 *e) { if (e) *e = 0; return -EOPNOTSUPP; }
-static inline int qcom_scm_request_encrypted_log(phys_addr_t b, size_t l, u32 id, bool s, bool e)
-{ (void)b; (void)l; (void)id; (void)s; (void)e; return -EOPNOTSUPP; }
 static inline int qcom_scm_camera_protect_phy_lanes(bool p, u64 m) { (void)p; (void)m; return 0; }
 
 #endif /* _ASTON_COMPAT_LINUX_QCOM_SCM_H_ */
