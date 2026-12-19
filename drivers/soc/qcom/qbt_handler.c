@@ -26,6 +26,7 @@
 #include <linux/mutex.h>
 #include <linux/atomic.h>
 #include <linux/of_gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/kfifo.h>
 #include <linux/poll.h>
 #include <linux/input.h>
@@ -42,8 +43,7 @@
 #define QBT_TOUCH_FD_VERSION_3 3
 
 struct finger_detect_gpio {
-	int gpio;
-	int active_low;
+	struct gpio_desc *desc;
 	int irq;
 	struct work_struct work;
 	int last_gpio_state;
@@ -1065,7 +1065,7 @@ static void qbt_gpio_report_event(struct qbt_drvdata *drvdata, int state)
 		return;
 
 	pr_debug("gpio %d: report state %d current_time %lu uS\n",
-		drvdata->fd_gpio.gpio, state,
+		desc_to_gpio(drvdata->fd_gpio.desc), state,
 		(unsigned long)ktime_to_us(ktime_get()));
 
 	drvdata->fd_gpio.event_reported = 1;
@@ -1089,11 +1089,10 @@ static void qbt_gpio_work_func(struct work_struct *work)
 
 	drvdata = container_of(work, struct qbt_drvdata, fd_gpio.work);
 
-	state = (gpio_get_value(drvdata->fd_gpio.gpio) ?
-			QBT_EVENT_FINGER_DOWN : QBT_EVENT_FINGER_UP)
-			^ drvdata->fd_gpio.active_low;
-
-	qbt_gpio_report_event(drvdata, state);
+	state = gpiod_get_value_cansleep(drvdata->fd_gpio.desc);
+	if (state >= 0)
+		qbt_gpio_report_event(drvdata, state ? QBT_EVENT_FINGER_DOWN :
+						     QBT_EVENT_FINGER_UP);
 	pm_relax(drvdata->dev);
 }
 
@@ -1209,23 +1208,12 @@ static int setup_fd_gpio_irq(struct platform_device *pdev,
 		goto end;
 	}
 
-	rc = devm_gpio_request_one(&pdev->dev, drvdata->fd_gpio.gpio,
-		GPIOF_IN, desc);
-	if (rc < 0) {
-		pr_err("failed to request gpio %d, error %d\n",
-			drvdata->fd_gpio.gpio, rc);
-		goto end;
-	}
-
-
-	irq = gpio_to_irq(drvdata->fd_gpio.gpio);
+	irq = gpiod_to_irq(drvdata->fd_gpio.desc);
 	if (irq < 0) {
 		rc = irq;
-		pr_err("unable to get irq number for gpio %d, error %d\n",
-			drvdata->fd_gpio.gpio, rc);
+		pr_err("unable to get finger detect IRQ: %d\n", rc);
 		goto end;
 	}
-
 
 	drvdata->fd_gpio.irq = irq;
 	INIT_WORK(&drvdata->fd_gpio.work, qbt_gpio_work_func);
@@ -1303,8 +1291,7 @@ static int qbt_read_device_tree(struct platform_device *pdev,
 	struct qbt_drvdata *drvdata)
 {
 	int rc = 0;
-	int gpio;
-	enum of_gpio_flags flags;
+	struct gpio_desc *fd;
 
 	drvdata->intr2_gpio = of_get_named_gpio(pdev->dev.of_node,
 			"qcom,intr2-gpio", 0);
@@ -1320,17 +1307,13 @@ static int qbt_read_device_tree(struct platform_device *pdev,
 		goto end;
 	}
 
-	gpio = of_get_named_gpio_flags(pdev->dev.of_node,
-				"qcom,finger-detect-gpio", 0, &flags);
-	if (gpio < 0) {
-		pr_err("failed to get gpio flags\n");
-		drvdata->is_wuhb_connected = 0;
-		goto end;
-	}
+	fd = devm_gpiod_get_optional(&pdev->dev, "qcom,finger-detect", GPIOD_IN);
+	if (IS_ERR(fd))
+		return dev_err_probe(&pdev->dev, PTR_ERR(fd),
+				     "failed to get finger detect GPIO\n");
 
-	drvdata->is_wuhb_connected = 1;
-	drvdata->fd_gpio.gpio = gpio;
-	drvdata->fd_gpio.active_low = flags & OF_GPIO_ACTIVE_LOW;
+	drvdata->fd_gpio.desc = fd;
+	drvdata->is_wuhb_connected = !!fd;
 	pr_debug("is_wuhb_connected=%d\n", drvdata->is_wuhb_connected);
 
 end:
@@ -1391,7 +1374,8 @@ static int qbt_probe(struct platform_device *pdev)
 	if (rc < 0)
 		goto err_irq;
 	drvdata->fd_gpio.irq_enabled = false;
-	disable_irq(drvdata->fd_gpio.irq);
+	if (drvdata->is_wuhb_connected)
+		disable_irq(drvdata->fd_gpio.irq);
 
 	rc = setup_ipc_irq(pdev, drvdata);
 	if (rc < 0)
