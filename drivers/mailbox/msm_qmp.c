@@ -508,24 +508,6 @@ static void qmp_recv_data(struct qmp_mbox *mbox, u32 mbox_of)
 	send_irq(mbox->mdev);
 }
 
-void qmp_rx_callback(void *rx_bf, void *priv, u32 len)
-{
-	struct qmp_mbox *mbox = NULL;
-	struct qmp_pkt pkt;
-
-	if (!rx_bf || !priv || !len) {
-		pr_err("Invalid packet\n");
-		return;
-	}
-
-	mbox = (struct qmp_mbox *)priv;
-	pkt.size = len;
-	pkt.data = rx_bf;
-
-	QMP_INFO(mbox->mdev->ilc, "rx_buf = %s\n", (char *)rx_bf);
-	mbox_chan_received_data(&mbox->ctrl.chans[mbox->idx_in_flight], &pkt);
-}
-
 /**
  * init_mcore_state() - initialize the mcore state of a mailbox.
  * @mdev:	mailbox device to be initialized.
@@ -843,7 +825,7 @@ static void qmp_shim_worker(struct work_struct *work)
 
 		mbox->idx_in_flight = i;
 		QMP_INFO(mdev->ilc, "Calling qmp_send msg:%s\n", pkt->data);
-		rc = qmp_send(mbox->mdev->qmp, pkt->data, pkt->size);
+		rc = qmp_send(mdev->qmp, "%.*s", (int)pkt->size, (const char *)pkt->data);
 
 		spin_lock_irqsave(&mbox->tx_lock, flags);
 		pkt->size = 0;
@@ -1026,7 +1008,12 @@ static int qmp_parse_ipc(struct platform_device *pdev)
 	return 0;
 }
 
-static int qmp_shim_init(struct platform_device *pdev, struct qmp_device *mdev)
+static void qmp_release(void *data)
+{
+	qmp_put(data);
+}
+
+static int qmp_mailbox_init(struct platform_device *pdev, struct qmp_device *mdev)
 {
 	struct mbox_chan *chans;
 	struct qmp_mbox *mbox;
@@ -1037,6 +1024,9 @@ static int qmp_shim_init(struct platform_device *pdev, struct qmp_device *mdev)
 	mdev->qmp = qmp_get(&pdev->dev);
 	if (IS_ERR(mdev->qmp))
 		return PTR_ERR(mdev->qmp);
+	rc = devm_add_action_or_reset(&pdev->dev, qmp_release, mdev->qmp);
+	if (rc)
+		return rc;
 
 	mdev->name = of_get_property(pdev->dev.of_node, "label", NULL);
 	if (!mdev->name) {
@@ -1051,7 +1041,8 @@ static int qmp_shim_init(struct platform_device *pdev, struct qmp_device *mdev)
 		return -ENOMEM;
 
 	num_chans = get_mbox_num_chans(pdev->dev.of_node);
-	mbox->rx_disabled = (num_chans > 1) ? true : false;
+	/* The upstream AOSS QMP client interface is transmit-only. */
+	mbox->rx_disabled = true;
 	chans = devm_kzalloc(mdev->dev, sizeof(*chans) * num_chans, GFP_KERNEL);
 	if (!chans)
 		return -ENOMEM;
@@ -1091,7 +1082,6 @@ static int qmp_shim_init(struct platform_device *pdev, struct qmp_device *mdev)
 		return rc;
 	}
 	mdev_add_mbox(mdev, mbox);
-	qmp_register_rx_cb(mdev->qmp, (void *)mbox, qmp_rx_callback);
 
 	mdev->ilc = ipc_log_context_create(QMP_IPC_LOG_PAGE_CNT, mdev->name, 0);
 
@@ -1185,10 +1175,13 @@ static void qmp_mbox_remove(struct platform_device *pdev)
 	struct qmp_device *mdev = platform_get_drvdata(pdev);
 	struct qmp_mbox *mbox = NULL;
 
-	disable_irq(mdev->rx_irq_line);
+	if (!mdev->qmp)
+		disable_irq(mdev->rx_irq_line);
 
 	list_for_each_entry(mbox, &mdev->mboxes, list) {
 		mbox_controller_unregister(&mbox->ctrl);
+		if (mdev->qmp)
+			cancel_work_sync(&mbox->tx_work);
 		kfree(mbox->rx_pkt.data);
 	}
 }
@@ -1206,7 +1199,7 @@ static int qmp_mbox_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, mdev);
 
 	if (of_parse_phandle(edge_node, "qcom,qmp", 0))
-		return qmp_shim_init(pdev, mdev);
+		return qmp_mailbox_init(pdev, mdev);
 
 	ret = qmp_edge_init(pdev);
 	if (ret)
