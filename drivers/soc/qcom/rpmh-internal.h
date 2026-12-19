@@ -226,4 +226,8 @@ int rpmh_rsc_update_fast_path(struct rsc_drv *drv,
 			      const struct tcs_request *msg,
 			      u32 update_mask, int ch);
 
+int rpmh_init_fast_path(const struct device *dev, struct tcs_cmd *cmd, int n);
+int rpmh_update_fast_path(const struct device *dev, struct tcs_cmd *cmd, int n,
+			 u32 update_mask);
+
 #endif /* __RPM_INTERNAL_H__ */
