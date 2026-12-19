@@ -4,21 +4,6 @@
 
 #include <linux/firmware/qcom/qcom_scm.h>
 
-static inline bool qcom_scm_kgsl_set_smmu_aperture_available(void)
-{
-	return qcom_scm_set_gpu_smmu_aperture_is_available();
-}
-
-static inline int qcom_scm_kgsl_set_smmu_aperture(unsigned int num_context_bank)
-{
-	return qcom_scm_set_gpu_smmu_aperture(num_context_bank);
-}
-
-static inline int qcom_scm_pas_shutdown_retry(u32 peripheral)
-{
-	return qcom_scm_pas_shutdown(peripheral);
-}
-
 static inline int qcom_scm_io_reset(void) { return -EOPNOTSUPP; }
 static inline int qcom_scm_dcvs_reset(void) { return -EOPNOTSUPP; }
 static inline bool qcom_scm_dcvs_core_available(void) { return false; }
