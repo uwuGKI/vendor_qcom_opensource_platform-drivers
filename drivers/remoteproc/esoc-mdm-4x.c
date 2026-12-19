@@ -279,7 +279,6 @@ static int mdm_cmd_exe(enum esoc_cmd cmd, struct esoc_clink *esoc)
 		esoc_mdm_log("ESOC_EXIT_DEBUG: Setting AP2MDM_ERRFATAL = 0\n");
 		gpio_set_value(MDM_GPIO(mdm, AP2MDM_ERRFATAL), 0);
 		dev_dbg(mdm->dev, "exiting debug state after power on\n");
-		mdm->get_restart_reason = true;
 		break;
 	default:
 		esoc_mdm_log("Invalid command\n");
@@ -312,33 +311,6 @@ static void mdm_status_fn(struct work_struct *work)
 	dev_dbg(dev, "%s: status:%d\n", __func__, value);
 	/* Update gpio configuration to "running" config. */
 	mdm_update_gpio_configs(mdm, GPIO_UPDATE_RUNNING_CONFIG);
-}
-
-static void mdm_get_restart_reason(struct work_struct *work)
-{
-
-	int ret = 0;
-	int ntries = 0;
-	char sfr_buf[RD_BUF_SIZE];
-	struct mdm_ctrl *mdm = container_of(work, struct mdm_ctrl, restart_reason_work);
-	struct device *dev = mdm->dev;
-
-	do {
-		qcom_sysmon_get_reason(mdm->esoc->rproc_sysmon, sfr_buf, sizeof(sfr_buf));
-		if (!ret) {
-			esoc_mdm_log("restart reason is %s\n", sfr_buf);
-			dev_err(dev, "mdm restart reason is %s\n", sfr_buf);
-			break;
-		}
-		msleep(SFR_RETRY_INTERVAL);
-	} while (++ntries < SFR_MAX_RETRIES);
-	if (ntries == SFR_MAX_RETRIES) {
-		esoc_mdm_log("restart reason not obtained. err:\n");
-		dev_dbg(dev, "%s: Error retrieving restart reason:\n",
-						__func__);
-	}
-	mdm->get_restart_reason = false;
-
 }
 
 void mdm_wait_for_status_low(struct mdm_ctrl *mdm, bool atomic)
@@ -500,8 +472,6 @@ static irqreturn_t mdm_status_change(int irq, void *dev_id)
 		mdm->ready = true;
 		esoc_clink_evt_notify(ESOC_BOOT_STATE, esoc);
 		queue_work(mdm->mdm_queue, &mdm->mdm_status_work);
-		if (mdm->get_restart_reason)
-			queue_work(mdm->mdm_queue, &mdm->restart_reason_work);
 		if (esoc->auto_boot)
 			esoc->clink_ops->notify(ESOC_BOOT_DONE, esoc);
 	}
@@ -838,9 +808,7 @@ static int mdm9x55_setup_hw(struct mdm_ctrl *mdm,
 	dev_dbg(mdm->dev, "esoc registration done\n");
 	init_completion(&mdm->debug_done);
 	INIT_WORK(&mdm->mdm_status_work, mdm_status_fn);
-	INIT_WORK(&mdm->restart_reason_work, mdm_get_restart_reason);
 	INIT_DELAYED_WORK(&mdm->mdm2ap_status_check_work, mdm2ap_status_check);
-	mdm->get_restart_reason = false;
 	mdm->debug_fail = false;
 	mdm->esoc = esoc;
 	mdm->init = 0;
@@ -935,9 +903,7 @@ static int sdx_setup_hw(struct mdm_ctrl *mdm, const struct mdm_ops *ops,
 
 	init_completion(&mdm->debug_done);
 	INIT_WORK(&mdm->mdm_status_work, mdm_status_fn);
-	INIT_WORK(&mdm->restart_reason_work, mdm_get_restart_reason);
 	INIT_DELAYED_WORK(&mdm->mdm2ap_status_check_work, mdm2ap_status_check);
-	mdm->get_restart_reason = false;
 	mdm->debug_fail = false;
 	mdm->esoc = esoc;
 	mdm->init = 0;
@@ -1055,9 +1021,7 @@ static int sdx55m_setup_hw(struct mdm_ctrl *mdm, const struct mdm_ops *ops,
 
 	init_completion(&mdm->debug_done);
 	INIT_WORK(&mdm->mdm_status_work, mdm_status_fn);
-	INIT_WORK(&mdm->restart_reason_work, mdm_get_restart_reason);
 	INIT_DELAYED_WORK(&mdm->mdm2ap_status_check_work, mdm2ap_status_check);
-	mdm->get_restart_reason = false;
 	mdm->debug_fail = false;
 	mdm->esoc = esoc;
 	mdm->init = 0;

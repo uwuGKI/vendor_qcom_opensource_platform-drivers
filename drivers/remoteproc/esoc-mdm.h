@@ -74,7 +74,6 @@ struct mdm_ctrl {
 	struct workqueue_struct *mdm_queue;
 	struct delayed_work mdm2ap_status_check_work;
 	struct work_struct mdm_status_work;
-	struct work_struct restart_reason_work;
 	struct completion debug_done;
 	struct device *dev;
 	struct pinctrl *pinctrl;
@@ -82,8 +81,8 @@ struct mdm_ctrl {
 	struct pinctrl_state *gpio_state_running;
 	struct pinctrl_state *gpio_state_active;
 	struct pinctrl_state *gpio_state_suspend;
-	struct gpio_desc *soft_reset;
 	int mdm2ap_status_valid_old_config;
+	struct gpio_desc *soft_reset;
 	int soft_reset_inverted;
 	int errfatal_irq;
 	int status_irq;
@@ -98,7 +97,6 @@ struct mdm_ctrl {
 	unsigned int shutdown_timeout_ms;
 	unsigned int reset_time_ms;
 	struct esoc_clink *esoc;
-	bool get_restart_reason;
 	unsigned long irq_mask;
 	bool ready;
 	bool dual_interface;
@@ -158,7 +156,7 @@ static inline int mdm_pon_dt_init(struct mdm_ctrl *mdm)
 {
 	if (mdm->pon_ops->dt_init)
 		return mdm->pon_ops->dt_init(mdm);
-	return -ENOENT;
+	return 0;
 }
 static inline int mdm_pon_setup(struct mdm_ctrl *mdm)
 {
