@@ -45,21 +45,6 @@
 
 #include "pci.h"
 struct aer_header_log_regs { unsigned int dw0; unsigned int dw1; unsigned int dw2; unsigned int dw3; };
-static inline int pci_enable_pcie_error_reporting(struct pci_dev *d) { (void)d; return 0; }
-static inline int pci_disable_pcie_error_reporting(struct pci_dev *d) { (void)d; return 0; }
-static inline int pci_cleanup_aer_uncorrect_error_status(struct pci_dev *d) { (void)d; return 0; }
-static inline void *qcom_register_early_ssr_notifier(const char *n, struct notifier_block *nb) { (void)n; (void)nb; return NULL; }
-static inline int qcom_unregister_early_ssr_notifier(void *h, struct notifier_block *nb) { (void)h; (void)nb; return 0; }
-static int __k618_of_pci_bus_range(struct device_node *node, struct resource *res)
-{
-	u32 bus_range[2];
-	if (of_property_read_u32_array(node, "bus-range", bus_range, 2))
-		return -EINVAL;
-	res->flags = IORESOURCE_BUS;
-	res->start = bus_range[0];
-	res->end = bus_range[1];
-	return 0;
-}
 
 
 #define PCIE_VENDOR_ID_QCOM (0x17cb)
@@ -5778,11 +5763,6 @@ static int msm_pcie_config_device_info(struct pci_dev *pcidev, void *pdev)
 		if (pci_pcie_type(pcidev) == PCI_EXP_TYPE_ROOT_PORT)
 			pcie_dev->aer_stats = NULL;
 
-		if (pci_enable_pcie_error_reporting(pcidev))
-			PCIE_ERR(pcie_dev,
-				 "PCIe: RC%d: PCIE error reporting unavailable on %02x:%02x:%01x\n",
-				 pcie_dev->rc_idx, pcidev->bus->number,
-				 PCI_SLOT(pcidev->devfn), PCI_FUNC(pcidev->devfn));
 	}
 
 	return 0;
@@ -9196,7 +9176,7 @@ static void msm_pcie_drv_connect_worker(struct work_struct *work)
 		return;
 
 	if (!pcie_drv->notifier) {
-		pcie_drv->notifier = qcom_register_early_ssr_notifier(pcie_dev->drv_name,
+		pcie_drv->notifier = qcom_register_ssr_notifier(pcie_dev->drv_name,
 								      &pcie_drv->nb);
 		if (IS_ERR(pcie_drv->notifier)) {
 			PCIE_ERR(pcie_dev, "PCIe: RC%d: DRV: failed to register ssr notifier\n",
