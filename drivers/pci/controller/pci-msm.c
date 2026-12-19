@@ -705,8 +705,6 @@ struct msm_pcie_drv_info {
 
 #define AER_ERROR_SOURCES_MAX (128)
 
-#define AER_MAX_TYPEOF_COR_ERRS 16 /* as per PCI_ERR_COR_STATUS */
-#define AER_MAX_TYPEOF_UNCOR_ERRS 27 /* as per PCI_ERR_UNCOR_STATUS*/
 #define	PCI_EXP_AER_FLAGS (PCI_EXP_DEVCTL_CERE | PCI_EXP_DEVCTL_NFERE | \
 			   PCI_EXP_DEVCTL_FERE | PCI_EXP_DEVCTL_URRE)
 
@@ -739,42 +737,6 @@ struct msm_aer_err_info {
 struct aer_err_source {
 	unsigned int status;
 	unsigned int id;
-};
-
-/* AER stats for the device */
-struct aer_stats {
-
-	/*
-	 * Fields for all AER capable devices. They indicate the errors
-	 * "as seen by this device". Note that this may mean that if an
-	 * end point is causing problems, the AER counters may increment
-	 * at its link partner (e.g. root port) because the errors will be
-	 * "seen" by the link partner and not he problematic end point
-	 * itself (which may report all counters as 0 as it never saw any
-	 * problems).
-	 */
-	/* Counters for different type of correctable errors */
-	u64 dev_cor_errs[AER_MAX_TYPEOF_COR_ERRS];
-	/* Counters for different type of fatal uncorrectable errors */
-	u64 dev_fatal_errs[AER_MAX_TYPEOF_UNCOR_ERRS];
-	/* Counters for different type of nonfatal uncorrectable errors */
-	u64 dev_nonfatal_errs[AER_MAX_TYPEOF_UNCOR_ERRS];
-	/* Total number of ERR_COR sent by this device */
-	u64 dev_total_cor_errs;
-	/* Total number of ERR_FATAL sent by this device */
-	u64 dev_total_fatal_errs;
-	/* Total number of ERR_NONFATAL sent by this device */
-	u64 dev_total_nonfatal_errs;
-
-	/*
-	 * Fields for Root ports & root complex event collectors only, these
-	 * indicate the total number of ERR_COR, ERR_FATAL, and ERR_NONFATAL
-	 * messages received by the root port / event collector, INCLUDING the
-	 * ones that are generated internally (by the rootport itself)
-	 */
-	u64 rootport_total_cor_errs;
-	u64 rootport_total_fatal_errs;
-	u64 rootport_total_nonfatal_errs;
 };
 
 #define AER_LOG_TLP_MASKS (PCI_ERR_UNC_POISON_TLP| \
@@ -1129,7 +1091,6 @@ struct msm_pcie_dev_t {
 
 	bool aer_dump;
 	bool panic_on_aer;
-	struct aer_stats *aer_stats;
 	void (*rumi_init)(struct msm_pcie_dev_t *pcie_dev);
 
 	u32 *filtered_bdfs;
@@ -2621,85 +2582,6 @@ static const struct attribute_group msm_pcie_debug_attr_group = {
 	.attrs	= msm_pcie_debug_attrs,
 };
 
-/* AER sysfs entries */
-#define aer_stats_dev_attr(name, stats_array, strings_array,		\
-			   total_string, total_field)			\
-	static ssize_t							\
-	name##_show(struct device *dev, struct device_attribute *attr,	\
-		     char *buf)						\
-{									\
-	unsigned int i;							\
-	u64 *stats;							\
-	struct msm_pcie_dev_t *pcie_dev = dev_get_drvdata(dev);		\
-	size_t len = 0;							\
-									\
-	if (!pcie_dev->aer_stats)					\
-		return -ENODEV;						\
-									\
-	stats = pcie_dev->aer_stats->stats_array;			\
-									\
-	for (i = 0; i < ARRAY_SIZE(pcie_dev->aer_stats->stats_array); i++) {\
-		if (strings_array[i])					\
-			len += sysfs_emit_at(buf, len, "%s %llu\n",	\
-					     strings_array[i],		\
-					     stats[i]);			\
-		else if (stats[i])					\
-			len += sysfs_emit_at(buf, len,			\
-					     #stats_array "_bit[%d] %llu\n",\
-					     i, stats[i]);		\
-	}								\
-	len += sysfs_emit_at(buf, len, "TOTAL_%s %llu\n", total_string,	\
-			     pcie_dev->aer_stats->total_field);		\
-	return len;							\
-}									\
-static DEVICE_ATTR_RO(name)
-
-aer_stats_dev_attr(aer_dev_correctable, dev_cor_errs,
-		   aer_correctable_error_string, "ERR_COR",
-		   dev_total_cor_errs);
-aer_stats_dev_attr(aer_dev_fatal, dev_fatal_errs,
-		   aer_uncorrectable_error_string, "ERR_FATAL",
-		   dev_total_fatal_errs);
-aer_stats_dev_attr(aer_dev_nonfatal, dev_nonfatal_errs,
-		   aer_uncorrectable_error_string, "ERR_NONFATAL",
-		   dev_total_nonfatal_errs);
-
-#define aer_stats_rootport_attr(name, field)				\
-	static ssize_t							\
-	name##_show(struct device *dev, struct device_attribute *attr,	\
-		     char *buf)						\
-{									\
-	struct msm_pcie_dev_t *pcie_dev = dev_get_drvdata(dev);		\
-									\
-	if (!pcie_dev->aer_stats)					\
-		return -ENODEV;						\
-									\
-	return sysfs_emit(buf, "%llu\n", pcie_dev->aer_stats->field);	\
-}									\
-static DEVICE_ATTR_RO(name)
-
-aer_stats_rootport_attr(aer_rootport_total_err_cor,
-			 rootport_total_cor_errs);
-aer_stats_rootport_attr(aer_rootport_total_err_fatal,
-			 rootport_total_fatal_errs);
-aer_stats_rootport_attr(aer_rootport_total_err_nonfatal,
-			 rootport_total_nonfatal_errs);
-
-static struct attribute *msm_aer_stats_attrs[] = {
-	&dev_attr_aer_dev_correctable.attr,
-	&dev_attr_aer_dev_fatal.attr,
-	&dev_attr_aer_dev_nonfatal.attr,
-	&dev_attr_aer_rootport_total_err_cor.attr,
-	&dev_attr_aer_rootport_total_err_fatal.attr,
-	&dev_attr_aer_rootport_total_err_nonfatal.attr,
-	NULL
-};
-
-static const struct attribute_group msm_aer_stats_attr_group = {
-	.name = "aer_stats",
-	.attrs  = msm_aer_stats_attrs,
-};
-
 static void msm_pcie_sysfs_init(struct msm_pcie_dev_t *dev)
 {
 	int ret;
@@ -2710,23 +2592,13 @@ static void msm_pcie_sysfs_init(struct msm_pcie_dev_t *dev)
 		PCIE_DBG_FS(dev,
 			"RC%d: failed to create sysfs debug group\n",
 			dev->rc_idx);
-
-	ret = sysfs_create_group(&dev->pdev->dev.kobj,
-					&msm_aer_stats_attr_group);
-	if (ret)
-		PCIE_DBG_FS(dev,
-			"RC%d: failed to create sysfs debug group\n",
-			dev->rc_idx);
 }
 
 static void msm_pcie_sysfs_exit(struct msm_pcie_dev_t *dev)
 {
-	if (dev->pdev) {
+	if (dev->pdev)
 		sysfs_remove_group(&dev->pdev->dev.kobj,
 					&msm_pcie_debug_attr_group);
-		sysfs_remove_group(&dev->pdev->dev.kobj,
-					&msm_aer_stats_attr_group);
-	}
 }
 #else
 static void msm_pcie_sysfs_init(struct msm_pcie_dev_t *dev)
@@ -5759,12 +5631,6 @@ static int msm_pcie_config_device_info(struct pci_dev *pcidev, void *pdev)
 		pci_set_master(pcidev);
 	}
 
-	if (pcie_dev->aer_enable) {
-		if (pci_pcie_type(pcidev) == PCI_EXP_TYPE_ROOT_PORT)
-			pcie_dev->aer_stats = NULL;
-
-	}
-
 	return 0;
 }
 
@@ -6125,58 +5991,6 @@ static void handle_link_recover(struct work_struct *work)
 }
 
 /* AER error handling */
-static void msm_pci_dev_aer_stats_incr(struct pci_dev *pdev,
-				       struct msm_aer_err_info *info)
-{
-	unsigned long status = info->status & ~info->mask;
-	int i, max = -1;
-	u64 *counter = NULL;
-	struct aer_stats *aer_stats = NULL;
-
-	if (!aer_stats)
-		return;
-
-	switch (info->severity) {
-	case AER_CORRECTABLE:
-		aer_stats->dev_total_cor_errs++;
-		counter = &aer_stats->dev_cor_errs[0];
-		max = AER_MAX_TYPEOF_COR_ERRS;
-		break;
-	case AER_NONFATAL:
-		aer_stats->dev_total_nonfatal_errs++;
-		counter = &aer_stats->dev_nonfatal_errs[0];
-		max = AER_MAX_TYPEOF_UNCOR_ERRS;
-		break;
-	case AER_FATAL:
-		aer_stats->dev_total_fatal_errs++;
-		counter = &aer_stats->dev_fatal_errs[0];
-		max = AER_MAX_TYPEOF_UNCOR_ERRS;
-		break;
-	}
-
-	for_each_set_bit(i, &status, max)
-		counter[i]++;
-}
-
-static void msm_pci_rootport_aer_stats_incr(struct pci_dev *pdev,
-					    struct aer_err_source *e_src)
-{
-	struct aer_stats *aer_stats = NULL;
-
-	if (!aer_stats)
-		return;
-
-	if (e_src->status & PCI_ERR_ROOT_COR_RCV)
-		aer_stats->rootport_total_cor_errs++;
-
-	if (e_src->status & PCI_ERR_ROOT_UNCOR_RCV) {
-		if (e_src->status & PCI_ERR_ROOT_FATAL_RCV)
-			aer_stats->rootport_total_fatal_errs++;
-		else
-			aer_stats->rootport_total_nonfatal_errs++;
-	}
-}
-
 static void msm_print_tlp_header(struct pci_dev *dev,
 				 struct msm_aer_err_info *info)
 {
@@ -6206,7 +6020,6 @@ static void msm_aer_print_error_stats(struct pci_dev *dev,
 			 info->rdev->rc_idx, i, errmsg,
 			 info->first_error == i ? " (First)" : "");
 	}
-	msm_pci_dev_aer_stats_incr(dev, info);
 }
 
 void msm_aer_print_error(struct pci_dev *dev, struct msm_aer_err_info *info)
@@ -6555,8 +6368,6 @@ static void msm_aer_isr_one_error(struct msm_pcie_dev_t *dev,
 	struct msm_aer_err_info e_info;
 
 	e_info.rdev = dev;
-
-	msm_pci_rootport_aer_stats_incr(dev->dev, e_src);
 
 	/*
 	 * There is a possibility that both correctable error and
