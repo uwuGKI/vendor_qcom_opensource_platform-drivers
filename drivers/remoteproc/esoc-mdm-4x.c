@@ -8,6 +8,8 @@
 #include <linux/workqueue.h>
 #include <linux/sched/clock.h>
 #include <linux/regulator/consumer.h>
+#include <linux/gpio/consumer.h>
+
 #include "esoc-mdm.h"
 
 enum gpio_update_config {
@@ -59,7 +61,7 @@ static void mdm_debug_gpio_show(struct mdm_ctrl *mdm)
 	dev_dbg(dev, "%s: MDM2AP_STATUS gpio = %d\n", __func__, MDM_GPIO(mdm, MDM2AP_STATUS));
 	dev_dbg(dev, "%s: AP2MDM_STATUS gpio = %d\n", __func__, MDM_GPIO(mdm, AP2MDM_STATUS));
 	dev_dbg(dev, "%s: AP2MDM_SOFT_RESET gpio = %d\n",
-		__func__, MDM_GPIO(mdm, AP2MDM_SOFT_RESET));
+		__func__, (mdm->soft_reset ? desc_to_gpio(mdm->soft_reset) : -1));
 	dev_dbg(dev, "%s: MDM2AP_WAKEUP gpio = %d\n", __func__, MDM_GPIO(mdm, MDM2AP_WAKEUP));
 	dev_dbg(dev, "%s: AP2MDM_WAKEUP gpio = %d\n", __func__, MDM_GPIO(mdm, AP2MDM_WAKEUP));
 	dev_dbg(dev, "%s: AP2MDM_PMIC_PWR_EN gpio = %d\n",
@@ -75,7 +77,7 @@ static void mdm_debug_gpio_ipc_log(struct mdm_ctrl *mdm)
 	esoc_mdm_log("AP2MDM_ERRFATAL gpio = %d\n", MDM_GPIO(mdm, AP2MDM_ERRFATAL));
 	esoc_mdm_log("MDM2AP_STATUS gpio = %d\n", MDM_GPIO(mdm, MDM2AP_STATUS));
 	esoc_mdm_log("AP2MDM_STATUS gpio = %d\n", MDM_GPIO(mdm, AP2MDM_STATUS));
-	esoc_mdm_log("AP2MDM_SOFT_RESET gpio = %d\n", MDM_GPIO(mdm, AP2MDM_SOFT_RESET));
+	esoc_mdm_log("AP2MDM_SOFT_RESET gpio = %d\n", (mdm->soft_reset ? desc_to_gpio(mdm->soft_reset) : -1));
 }
 
 static void mdm_enable_irqs(struct mdm_ctrl *mdm)

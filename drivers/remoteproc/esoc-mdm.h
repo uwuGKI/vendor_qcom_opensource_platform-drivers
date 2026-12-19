@@ -82,6 +82,7 @@ struct mdm_ctrl {
 	struct pinctrl_state *gpio_state_running;
 	struct pinctrl_state *gpio_state_active;
 	struct pinctrl_state *gpio_state_suspend;
+	struct gpio_desc *soft_reset;
 	int mdm2ap_status_valid_old_config;
 	int soft_reset_inverted;
 	int errfatal_irq;

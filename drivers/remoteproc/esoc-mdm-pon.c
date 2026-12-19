@@ -4,6 +4,8 @@
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/gpio/consumer.h>
+
 #include "esoc-mdm.h"
 #include <linux/regulator/consumer.h>
 #include <linux/input/qpnp-power-on.h>
@@ -18,7 +20,7 @@ static int mdm9x55_toggle_soft_reset(struct mdm_ctrl *mdm, bool atomic)
 		soft_reset_direction_assert = 1;
 		soft_reset_direction_de_assert = 0;
 	}
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction_assert);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction_assert);
 	/*
 	 * Allow PS hold assert to be detected
 	 */
@@ -30,7 +32,7 @@ static int mdm9x55_toggle_soft_reset(struct mdm_ctrl *mdm, bool atomic)
 		 * panic handler, which has to executed atomically.
 		 */
 		mdelay(mdm->reset_time_ms);
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction_de_assert);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction_de_assert);
 	return 0;
 }
 
@@ -45,9 +47,9 @@ static int sdx50m_toggle_soft_reset(struct mdm_ctrl *mdm, bool atomic)
 	}
 
 	esoc_mdm_log("RESET GPIO value (before doing a reset): %d\n",
-		     gpio_get_value(MDM_GPIO(mdm, AP2MDM_SOFT_RESET)));
+		     gpiod_get_raw_value(mdm->soft_reset));
 	esoc_mdm_log("Setting AP2MDM_SOFT_RESET = %d\n", soft_reset_direction_assert);
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction_assert);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction_assert);
 	/*
 	 * Allow PS hold assert to be detected
 	 */
@@ -61,7 +63,7 @@ static int sdx50m_toggle_soft_reset(struct mdm_ctrl *mdm, bool atomic)
 		mdelay(100);
 
 	esoc_mdm_log("Setting AP2MDM_SOFT_RESET = %d\n", soft_reset_direction_de_assert);
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction_de_assert);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction_de_assert);
 	return 0;
 }
 
@@ -142,7 +144,7 @@ static int mdm9x55_power_down(struct mdm_ctrl *mdm)
 		soft_reset_direction_de_assert = 0;
 	}
 	/* Assert the soft reset line whether mdm2ap_status went low or not */
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction_assert);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction_assert);
 	dev_dbg(dev, "Doing a hard reset\n");
 	/*
 	 * Currently, there is a debounce timer on the charm PMIC. It is
@@ -151,7 +153,7 @@ static int mdm9x55_power_down(struct mdm_ctrl *mdm)
 	 * reset has occurred before the function exits.
 	 */
 	msleep(406);
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction_de_assert);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction_de_assert);
 	return 0;
 }
 
@@ -161,9 +163,9 @@ static int sdx50m_power_down(struct mdm_ctrl *mdm)
 	int soft_reset_direction = mdm->soft_reset_inverted ? 1 : 0;
 	/* Assert the soft reset line whether mdm2ap_status went low or not */
 	esoc_mdm_log("Setting AP2MDM_SOFT_RESET = %d\n", soft_reset_direction);
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction);
 	dev_dbg(dev, "Doing a hard reset\n");
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), soft_reset_direction);
+	gpiod_direction_output_raw(mdm->soft_reset, soft_reset_direction);
 	/*
 	 * Currently, there is a debounce timer on the charm PMIC. It is
 	 * necessary to hold the PMIC RESET low for 406ms
@@ -184,7 +186,7 @@ static void mdm9x55_cold_reset(struct mdm_ctrl *mdm)
 {
 	dev_dbg(mdm->dev, "Triggering mdm cold reset");
 
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), !!mdm->soft_reset_inverted);
+	gpiod_direction_output_raw(mdm->soft_reset, !!mdm->soft_reset_inverted);
 
 	/*
 	 * The function is executed as a part of the atomic reboot handler.
@@ -192,14 +194,14 @@ static void mdm9x55_cold_reset(struct mdm_ctrl *mdm)
 	 */
 	mdelay(334);
 
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), !mdm->soft_reset_inverted);
+	gpiod_direction_output_raw(mdm->soft_reset, !mdm->soft_reset_inverted);
 }
 
 static void sdx50m_cold_reset(struct mdm_ctrl *mdm)
 {
 	dev_dbg(mdm->dev, "Triggering mdm cold reset");
 	esoc_mdm_log("Setting AP2MDM_SOFT_RESET = %d\n", !!mdm->soft_reset_inverted);
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), !!mdm->soft_reset_inverted);
+	gpiod_direction_output_raw(mdm->soft_reset, !!mdm->soft_reset_inverted);
 
 	/*
 	 * The function is executed as a part of the atomic reboot handler.
@@ -208,56 +210,29 @@ static void sdx50m_cold_reset(struct mdm_ctrl *mdm)
 	mdelay(600);
 
 	esoc_mdm_log("Setting AP2MDM_SOFT_RESET = %d\n", !!mdm->soft_reset_inverted);
-	gpio_direction_output(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), !mdm->soft_reset_inverted);
+	gpiod_direction_output_raw(mdm->soft_reset, !mdm->soft_reset_inverted);
 }
 
 static int mdm9x55_pon_dt_init(struct mdm_ctrl *mdm)
 {
-	int val;
-	struct device_node *node = mdm->dev->of_node;
-	enum of_gpio_flags flags = OF_GPIO_ACTIVE_LOW;
-
-
-	val = of_property_read_u32(node, "qcom,reset-time-ms", &mdm->reset_time_ms);
-	if (val)
+	if (of_property_read_u32(mdm->dev->of_node, "qcom,reset-time-ms",
+				 &mdm->reset_time_ms))
 		mdm->reset_time_ms = DEF_MDM9X55_RESET_TIME;
 
-	val = of_get_named_gpio_flags(node, "qcom,ap2mdm-soft-reset-gpio", 0, &flags);
-	if (val >= 0) {
-		MDM_GPIO(mdm, AP2MDM_SOFT_RESET) = val;
-		if (flags & OF_GPIO_ACTIVE_LOW)
-			mdm->soft_reset_inverted = 1;
-		return 0;
-	} else
-		return -EIO;
-}
-
-static int mdm4x_pon_dt_init(struct mdm_ctrl *mdm)
-{
-	int val;
-	struct device_node *node = mdm->dev->of_node;
-	enum of_gpio_flags flags = OF_GPIO_ACTIVE_LOW;
-
-	val = of_get_named_gpio_flags(node, "qcom,ap2mdm-soft-reset-gpio", 0, &flags);
-	if (val >= 0) {
-		MDM_GPIO(mdm, AP2MDM_SOFT_RESET) = val;
-		if (flags & OF_GPIO_ACTIVE_LOW)
-			mdm->soft_reset_inverted = 1;
-		return 0;
-	} else
-		return -EIO;
+	return 0;
 }
 
 static int mdm4x_pon_setup(struct mdm_ctrl *mdm)
 {
 	struct device *dev = mdm->dev;
+	struct gpio_desc *reset;
 
-	if (gpio_is_valid(MDM_GPIO(mdm, AP2MDM_SOFT_RESET))) {
-		if (gpio_request(MDM_GPIO(mdm, AP2MDM_SOFT_RESET), "AP2MDM_SOFT_RESET")) {
-			dev_err(dev, "Cannot config AP2MDM_SOFT_RESET gpio\n");
-			return -EIO;
-		}
-	}
+	reset = devm_gpiod_get(dev, "qcom,ap2mdm-soft-reset", GPIOD_ASIS);
+	if (IS_ERR(reset))
+		return dev_err_probe(dev, PTR_ERR(reset), "cannot get modem reset GPIO\n");
+
+	mdm->soft_reset = reset;
+	mdm->soft_reset_inverted = gpiod_is_active_low(reset);
 	return 0;
 }
 
@@ -275,7 +250,6 @@ struct mdm_pon_ops sdx50m_pon_ops = {
 	.soft_reset = sdx50m_toggle_soft_reset,
 	.poff_force = sdx50m_power_down,
 	.cold_reset = sdx50m_cold_reset,
-	.dt_init = mdm4x_pon_dt_init,
 	.setup = mdm4x_pon_setup,
 };
 
